@@ -1,0 +1,145 @@
+name: TRM CPU Benchmark & Holdout Reflect
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      budget_sec:
+        description: "Optional override for per-task CPU train budget (seconds)"
+        required: false
+        default: "90"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify-eval-immutable:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Block edits to eval/ or workflow files
+        run: |
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- eval/ .github/workflows/)
+          if [ -n "$CHANGED" ]; then
+            echo "ERROR: Guardrail violated! Protected files were modified:"
+            echo "$CHANGED"
+            exit 1
+          fi
+          echo "Verified: eval/ and workflows are untouched."
+
+  benchmark:
+    needs: [verify-eval-immutable]
+    if: always() && (needs.verify-eval-immutable.result == 'success' || needs.verify-eval-immutable.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install CPU-only PyTorch & dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy pytest
+
+      - name: Run Smoke Tests
+        run: pytest -q
+
+      - name: Run Dev Benchmark
+        run: |
+          BUDGET="${{ inputs.budget_sec || '90' }}"
+          python -m eval.benchmark --split dev --budget-sec "$BUDGET" --output metrics/dev_latest.json
+
+      - name: Run Secret-Seeded Holdout Benchmark
+        env:
+          HOLDOUT_SEED: ${{ secrets.HOLDOUT_SEED }}
+        run: |
+          BUDGET="${{ inputs.budget_sec || '90' }}"
+          if [ -z "$HOLDOUT_SEED" ]; then
+            echo "WARNING: HOLDOUT_SEED repository secret is not set; skipping holdout split."
+            echo "Set Settings -> Secrets and variables -> Actions -> HOLDOUT_SEED to enable anti-overfitting holdout scoring."
+          else
+            python -m eval.benchmark --split holdout --budget-sec "$BUDGET" --output metrics/holdout_latest.json
+          fi
+
+      - name: Publish Scorecard Summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          lines = ["## TRM Stitch Loop CPU Scorecard", ""]
+          for label, path in [("Dev Split", Path("metrics/dev_latest.json")), ("Holdout Split (Official Reflect Metric)", Path("metrics/holdout_latest.json"))]:
+              if not path.exists():
+                  continue
+              data = json.loads(path.read_text())
+              lines.append(f"### {label} (`{data['git_sha']}`)")
+              lines.append(f"- **Composite Exact Match:** `{data['composite_exact_match']*100:.2f}%`")
+              lines.append(f"- **Composite Token Accuracy:** `{data['composite_token_accuracy']*100:.2f}%`")
+              lines.append(f"- **Mean Inference Latency:** `{data['mean_infer_ms_per_puzzle']:.2f} ms/puzzle`")
+              lines.append(f"- **Guardrails Pass:** `{data['all_guardrails_pass']}`")
+              lines.append("")
+              lines.append("| Task | Exact Match | Token Acc | Params | Train (s) | Infer (ms/puzzle) | Extra |")
+              lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+              for t, r in data["tasks"].items():
+                  extra_str = ", ".join(f"{k}={v}" for k, v in r.get("extra", {}).items()) or "-"
+                  lines.append(
+                      f"| `{t}` | {r['exact_match']*100:.2f}% | {r['token_accuracy']*100:.2f}% | "
+                      f"{r['param_count']:,} | {r['train_wall_sec']}s | {r['infer_ms_per_puzzle']:.2f} | {extra_str} |"
+                  )
+              lines.append("")
+
+          report = "\n".join(lines)
+          Path("metrics/scorecard.md").write_text(report)
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as f:
+                  f.write(report + "\n")
+          print(report)
+          PY
+
+      - name: Comment Scorecard on Pull Request
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('metrics/scorecard.md')) return;
+            const marker = '<!-- trm-stitch-loop-scorecard -->';
+            const body = marker + '\n' + fs.readFileSync('metrics/scorecard.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
+            const existing = comments.data.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Upload Metrics Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trm-benchmark-metrics-${{ github.sha }}
+          path: metrics/
+
+      - name: Emit Telemetry Webhook (Optional for Stitch Loop Reflect)
+        if: always() && secrets.STITCH_TELEMETRY_WEBHOOK != ''
+        env:
+          WEBHOOK_URL: ${{ secrets.STITCH_TELEMETRY_WEBHOOK }}
+        run: |
+          TARGET="metrics/holdout_latest.json"
+          [ -f "$TARGET" ] || TARGET="metrics/dev_latest.json"
+          curl -sS -X POST -H "Content-Type: application/json" --data-binary @"$TARGET" "$WEBHOOK_URL"

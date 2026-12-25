@@ -1,0 +1,14 @@
+[project]
+name = "trm-stitch-loop"
+version = "0.1.0"
+description = "CPU-native Tiny Recursive Model (TRM/STRM) benchmark designed for continuous optimization with Google Stitch Loop"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "torch>=2.3.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]

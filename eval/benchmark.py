@@ -1,0 +1,224 @@
+"""Immutable benchmark harness for Tiny Recursive Model (TRM/STRM) on CPU.
+
+DO NOT MODIFY THIS FILE DURING STITCH LOOP RUNS.
+CI checks eval/ integrity hashes before trusting any score.
+
+Usage:
+    python -m eval.benchmark --split dev --tasks sudoku6 maze arc_mini
+    python -m eval.benchmark --split holdout --holdout-seed 991234 --output metrics/latest.json
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import time
+from typing import Any
+
+from eval.tasks import TASK_SPECS, generate_dataset
+
+# Guardrail ceilings enforced on every PR
+MAX_PARAMS = 2_000_000
+MAX_INFER_MS_PER_PUZZLE = 50.0
+DEV_SEED_BASE = 20260000
+
+
+def _git_sha() -> str:
+    try:
+        return (
+            subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL)
+            .decode()
+            .strip()
+        )
+    except Exception:
+        return "uncommitted"
+
+
+def compute_eval_integrity_hash() -> str:
+    eval_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for p in sorted(eval_dir.glob("*.py")):
+        h.update(p.name.encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def evaluate_task(
+    task_name: str,
+    split: str,
+    eval_seed: int,
+    train_seed: int,
+    budget_override: float | None = None,
+) -> dict[str, Any]:
+    import torch
+    from src.infer import predict_batch
+    from src.train import train_model_for_task
+
+    spec = TASK_SPECS[task_name]
+    train_budget = budget_override if budget_override is not None else spec.train_budget_sec
+    n_eval = spec.num_dev_eval if split == "dev" else spec.num_holdout_eval
+
+    # 1. Train model from scratch on CPU within wall-clock budget
+    t0 = time.perf_counter()
+    model, train_meta = train_model_for_task(
+        spec=spec,
+        train_budget_sec=train_budget,
+        seed=train_seed,
+    )
+    train_wall_sec = time.perf_counter() - t0
+
+    param_count = sum(p.numel() for p in model.parameters())
+    if param_count > MAX_PARAMS:
+        raise RuntimeError(
+            f"Guardrail violated on {task_name}: param_count={param_count:,} > {MAX_PARAMS:,}"
+        )
+    if train_wall_sec > train_budget * 1.15 + 5.0:
+        raise RuntimeError(
+            f"Guardrail violated on {task_name}: train_wall_sec={train_wall_sec:.1f}s exceeded budget {train_budget:.1f}s"
+        )
+
+    # 2. Generate unseen evaluation split
+    eval_x, eval_y = generate_dataset(task_name, count=n_eval, seed=eval_seed)
+    x_tensor = torch.tensor(eval_x, dtype=torch.long)
+    y_tensor = torch.tensor(eval_y, dtype=torch.long)
+
+    # 3. Run inference on CPU and time it
+    model.eval()
+    t_inf0 = time.perf_counter()
+    with torch.no_grad():
+        preds, infer_meta = predict_batch(model, x_tensor, spec=spec)
+    infer_total_sec = time.perf_counter() - t_inf0
+    infer_ms_per_puzzle = (infer_total_sec * 1000.0) / n_eval
+
+    if preds.shape != y_tensor.shape:
+        raise RuntimeError(f"Shape mismatch: preds={tuple(preds.shape)} vs targets={tuple(y_tensor.shape)}")
+
+    cell_correct = (preds == y_tensor)
+    exact_match = cell_correct.all(dim=1).float().mean().item()
+    token_accuracy = cell_correct.float().mean().item()
+
+    # For Sudoku, also compute blank-cell accuracy (harder signal than full grid)
+    extra_metrics: dict[str, Any] = {}
+    if task_name == "sudoku6":
+        blank_mask = (x_tensor == 0)
+        extra_metrics["blank_cell_accuracy"] = cell_correct[blank_mask].float().mean().item()
+    elif task_name == "maze":
+        path_mask = (y_tensor == 4)
+        pred_path = (preds == 4)
+        tp = (path_mask & pred_path).sum().item()
+        fp = ((~path_mask) & pred_path).sum().item()
+        fn = (path_mask & (~pred_path)).sum().item()
+        f1 = (2 * tp) / max(1, 2 * tp + fp + fn)
+        extra_metrics["path_f1"] = f1
+
+    guardrail_pass = (
+        param_count <= MAX_PARAMS
+        and infer_ms_per_puzzle <= MAX_INFER_MS_PER_PUZZLE
+    )
+
+    return {
+        "task": task_name,
+        "split": split,
+        "n_eval": n_eval,
+        "exact_match": round(exact_match, 4),
+        "token_accuracy": round(token_accuracy, 4),
+        "param_count": param_count,
+        "train_wall_sec": round(train_wall_sec, 2),
+        "infer_ms_per_puzzle": round(infer_ms_per_puzzle, 3),
+        "guardrail_pass": guardrail_pass,
+        "train_meta": train_meta,
+        "infer_meta": infer_meta,
+        "extra": {k: round(v, 4) if isinstance(v, float) else v for k, v in extra_metrics.items()},
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TRM Stitch Loop CPU Benchmark")
+    parser.add_argument("--split", choices=["dev", "holdout"], default="dev")
+    parser.add_argument("--tasks", nargs="+", default=["sudoku6", "maze", "arc_mini"])
+    parser.add_argument("--holdout-seed", type=int, default=None)
+    parser.add_argument("--train-seed", type=int, default=42)
+    parser.add_argument("--budget-sec", type=float, default=None, help="Override per-task CPU train budget")
+    parser.add_argument("--output", type=str, default=None, help="Write JSON summary to this path")
+    parser.add_argument("--append-history", type=str, default=None, help="Append JSONL record to history file")
+    args = parser.parse_args()
+
+    if args.split == "holdout":
+        env_seed = os.environ.get("HOLDOUT_SEED")
+        base_seed = args.holdout_seed if args.holdout_seed is not None else (int(env_seed) if env_seed else None)
+        if base_seed is None:
+            print("ERROR: --split holdout requires --holdout-seed or HOLDOUT_SEED env var.", file=sys.stderr)
+            return 2
+    else:
+        base_seed = DEV_SEED_BASE
+
+    task_results: list[dict[str, Any]] = []
+    for idx, task_name in enumerate(args.tasks):
+        eval_seed = base_seed + idx * 1009 + 17
+        print(f"\n=== Running task: {task_name} (split={args.split}) ===", flush=True)
+        res = evaluate_task(
+            task_name=task_name,
+            split=args.split,
+            eval_seed=eval_seed,
+            train_seed=args.train_seed + idx * 31,
+            budget_override=args.budget_sec,
+        )
+        task_results.append(res)
+        print(
+            f"[{task_name}] exact_match={res['exact_match']*100:.2f}% | "
+            f"token_acc={res['token_accuracy']*100:.2f}% | "
+            f"params={res['param_count']:,} | "
+            f"train={res['train_wall_sec']}s | "
+            f"infer={res['infer_ms_per_puzzle']:.2f}ms/puzzle",
+            flush=True,
+        )
+
+    mean_exact = sum(r["exact_match"] for r in task_results) / len(task_results)
+    mean_token = sum(r["token_accuracy"] for r in task_results) / len(task_results)
+    mean_infer_ms = sum(r["infer_ms_per_puzzle"] for r in task_results) / len(task_results)
+    all_pass = all(r["guardrail_pass"] for r in task_results)
+
+    summary = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "git_sha": _git_sha(),
+        "split": args.split,
+        "eval_integrity_sha256": compute_eval_integrity_hash(),
+        "machine": {
+            "platform": platform.platform(),
+            "processor": platform.processor(),
+            "cpu_count": os.cpu_count(),
+            "python": platform.python_version(),
+        },
+        "composite_exact_match": round(mean_exact, 4),
+        "composite_token_accuracy": round(mean_token, 4),
+        "mean_infer_ms_per_puzzle": round(mean_infer_ms, 3),
+        "all_guardrails_pass": all_pass,
+        "tasks": {r["task"]: r for r in task_results},
+    }
+
+    print("\n=== SUMMARY ===")
+    print(json.dumps(summary, indent=2))
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2) + "\n")
+
+    if args.append_history:
+        hist_path = Path(args.append_history)
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        with hist_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(summary) + "\n")
+
+    return 0 if all_pass else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
