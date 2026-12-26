@@ -14,7 +14,9 @@ def test_compute_loss_unchanged_only_batch_matches_uniform() -> None:
     x = torch.randint(0, 7, (4, 16))
     targets = x.clone()
 
+    torch.manual_seed(42)
     loss_weighted, meta_w = model.compute_loss(x, targets, changed_cell_weight=5.0)
+    torch.manual_seed(42)
     loss_uniform, meta_u = model.compute_loss(x, targets, changed_cell_weight=1.0)
 
     assert torch.isfinite(loss_weighted)
@@ -41,23 +43,24 @@ def test_compute_loss_changed_cell_weight_emphasizes_changed_cells() -> None:
     assert loss_weighted.item() > loss_uniform.item() * 2.0
 
 
-def test_latent_recursion_conditions_on_x_emb_and_bounds_y_norm() -> None:
+def test_strm_step_conditions_on_x_emb_and_bounds_state_norm() -> None:
     torch.manual_seed(2)
-    model = TinyRecursiveModel(vocab_size=6, seq_len=16, dim=32, depth=2, n_latent_steps=0, n_sup_steps=4)
+    model = TinyRecursiveModel(vocab_size=6, seq_len=16, dim=32, depth=2, n_sup_steps=4)
+    model.eval()
     x1 = torch.zeros((2, 16), dtype=torch.long)
     x2 = torch.ones((2, 16), dtype=torch.long)
-    y0, z0 = model.init_states(2, x1.device)
+    h0 = model.init_state(2, x1.device)
 
-    # With n_latent_steps=0, y update still depends directly on x_emb.
-    y1, _ = model.latent_recursion(model.token_emb(x1) + model.pos_emb, y0, z0, n_latent_steps=0)
-    y2, _ = model.latent_recursion(model.token_emb(x2) + model.pos_emb, y0, z0, n_latent_steps=0)
-    assert not torch.allclose(y1, y2)
+    # Single STRM step depends directly on x_emb.
+    h1 = model.strm_step(model.token_emb(x1) + model.pos_emb, h0)
+    h2 = model.strm_step(model.token_emb(x2) + model.pos_emb, h0)
+    assert not torch.allclose(h1, h2)
 
-    # Across max_steps=8 recurrent steps, y RMS norm remains bounded near 1.0 (RMSNorm with unit weights).
-    y, z = y0, z0
+    # Across max_steps=16 recurrent steps, state RMS norm remains finite and bounded.
+    h = h0
     x_emb = model.token_emb(x1) + model.pos_emb
-    for _ in range(8):
-        y, z = model.latent_recursion(x_emb, y, z, n_latent_steps=2)
-        rms = y.pow(2).mean(dim=-1).sqrt()
+    for _ in range(16):
+        h = model.strm_step(x_emb, h)
+        rms = h.pow(2).mean(dim=-1).sqrt()
         assert torch.all(torch.isfinite(rms))
         assert rms.max().item() < 2.0
