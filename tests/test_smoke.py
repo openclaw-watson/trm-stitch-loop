@@ -61,6 +61,7 @@ def _full_batch_predict_reference(
     x,
     max_steps: int,
     halt_threshold: float,
+    min_steps: int = 1,
 ):
     import torch
 
@@ -72,20 +73,21 @@ def _full_batch_predict_reference(
 
     with torch.no_grad():
         x_emb = model.token_emb(x) + model.pos_emb
-        y, z = model.init_states(B, x.device)
+        h = model.init_state(B, x.device)
         halted = torch.zeros(B, dtype=torch.bool, device=x.device)
         preds = final_preds
         for step in range(1, max_steps + 1):
-            y, z, logits, halt_logit = model.forward_step(x_emb, y, z)
+            h, logits, halt_logit = model.forward_step(x_emb, h)
             preds = logits.argmax(dim=-1)
             halt_prob = torch.sigmoid(halt_logit)
-            newly_halted = (~halted) & (halt_prob >= halt_threshold)
-            if newly_halted.any():
-                final_preds[newly_halted] = preds[newly_halted]
-                exit_steps[newly_halted] = step
-                halted = halted | newly_halted
-            if halted.all():
-                break
+            if step >= min_steps:
+                newly_halted = (~halted) & (halt_prob >= halt_threshold)
+                if newly_halted.any():
+                    final_preds[newly_halted] = preds[newly_halted]
+                    exit_steps[newly_halted] = step
+                    halted = halted | newly_halted
+                if halted.all():
+                    break
         if (~halted).any():
             final_preds[~halted] = preds[~halted]
     return final_preds, exit_steps
@@ -116,10 +118,10 @@ def test_predict_compaction_halting_parity(monkeypatch: pytest.MonkeyPatch) -> N
     orig_forward_step = model.forward_step
     state = {"step": 0, "batch_sizes": []}
 
-    def scheduled_forward_step(x_emb, y, z):
+    def scheduled_forward_step(x_emb, h):
         state["step"] += 1
         state["batch_sizes"].append(x_emb.size(0))
-        y_out, z_out, logits, _ = orig_forward_step(x_emb, y, z)
+        h_out, logits, _ = orig_forward_step(x_emb, h)
         # Match each active item back to its original batch index via x_emb[:, 0, :]
         diffs = (x_emb[:, 0, :].unsqueeze(1) - x_emb_ref[:, 0, :].unsqueeze(0)).abs().sum(dim=-1)
         orig_indices = diffs.argmin(dim=-1)
@@ -129,7 +131,7 @@ def test_predict_compaction_halting_parity(monkeypatch: pytest.MonkeyPatch) -> N
             torch.full((x_emb.size(0),), 10.0, device=x_emb.device),
             torch.full((x_emb.size(0),), -10.0, device=x_emb.device),
         )
-        return y_out, z_out, logits, halt_logit
+        return h_out, logits, halt_logit
 
     monkeypatch.setattr(model, "forward_step", scheduled_forward_step)
 
@@ -146,15 +148,31 @@ def test_predict_compaction_halting_parity(monkeypatch: pytest.MonkeyPatch) -> N
     assert torch.equal(exits, ref_exits)
     assert exits.tolist() == [1, 2, 2, 4, 5, 1]
 
+    # 1b. Partial halting with min_steps gating (no halting or compaction before min_steps)
+    state["step"] = 0
+    state["batch_sizes"] = []
+    ref_preds, ref_exits = _full_batch_predict_reference(
+        model, x, max_steps=5, halt_threshold=0.85, min_steps=3
+    )
+    assert state["batch_sizes"] == [6, 6, 6, 6, 6]
+
+    state["step"] = 0
+    state["batch_sizes"] = []
+    preds, exits = model.predict(x, max_steps=5, halt_threshold=0.85, min_steps=3)
+    assert state["batch_sizes"] == [6, 6, 6, 2, 1]
+    assert torch.equal(preds, ref_preds)
+    assert torch.equal(exits, ref_exits)
+    assert exits.tolist() == [3, 3, 3, 4, 5, 3]
+
     # Restore original forward_step for remaining cases
     monkeypatch.undo()
 
     # Track batch sizes on unmodified forward_step
     seen_sizes: list[int] = []
 
-    def tracking_forward_step(x_emb, y, z):
+    def tracking_forward_step(x_emb, h):
         seen_sizes.append(x_emb.size(0))
-        return orig_forward_step(x_emb, y, z)
+        return orig_forward_step(x_emb, h)
 
     monkeypatch.setattr(model, "forward_step", tracking_forward_step)
 

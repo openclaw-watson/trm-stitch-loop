@@ -72,7 +72,7 @@ class MLPMixer1D(nn.Module):
 
 
 class TinyRecursiveModel(nn.Module):
-    """Baseline 2-layer Tiny Recursive Model with nested (y, z) latent refinement."""
+    """Tiny Recursive Model with STRM single-state EMA updates (arXiv:2611.23677)."""
 
     def __init__(
         self,
@@ -80,56 +80,70 @@ class TinyRecursiveModel(nn.Module):
         seq_len: int,
         dim: int = 128,
         depth: int = 2,
-        n_latent_steps: int = 4,
+        n_latent_steps: int = 1,
         n_sup_steps: int = 4,
+        ema_alpha_min: float = 0.3,
+        ema_alpha_max: float = 0.7,
+        ema_alpha_eval: float = 0.5,
     ) -> None:
         super().__init__()
+        if not (0.0 < ema_alpha_min <= ema_alpha_max <= 1.0):
+            raise ValueError(
+                f"Expected 0 < ema_alpha_min <= ema_alpha_max <= 1, got [{ema_alpha_min}, {ema_alpha_max}]"
+            )
+        if not (0.0 < ema_alpha_eval <= 1.0):
+            raise ValueError(f"Expected 0 < ema_alpha_eval <= 1, got {ema_alpha_eval}")
+
         self.vocab_size = vocab_size
         self.seq_len = seq_len
         self.dim = dim
+        # Retained for constructor backward compatibility; STRM runs 1 pass per step.
         self.n_latent_steps = n_latent_steps
         self.n_sup_steps = n_sup_steps
+        self.ema_alpha_min = ema_alpha_min
+        self.ema_alpha_max = ema_alpha_max
+        self.ema_alpha_eval = ema_alpha_eval
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.pos_emb = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
 
-        self.y_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
-        self.z_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
+        self.h_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
 
         self.net = MLPMixer1D(seq_len=seq_len, dim=dim, depth=depth)
         self.out_head = nn.Linear(dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
 
-    def init_states(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        y = self.y_init.expand(batch_size, -1, -1).to(device)
-        z = self.z_init.expand(batch_size, -1, -1).to(device)
-        return y, z
+    def init_state(self, batch_size: int, device: torch.device) -> torch.Tensor:
+        return self.h_init.expand(batch_size, -1, -1).to(device)
 
-    def latent_recursion(
-        self,
-        x_emb: torch.Tensor,
-        y: torch.Tensor,
-        z: torch.Tensor,
-        n_latent_steps: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        steps = self.n_latent_steps if n_latent_steps is None else n_latent_steps
-        for _ in range(steps):
-            z = self.net(x_emb + y + z)
-        y = self.net(y + z)
-        return y, z
+    def _sample_alpha(self, x_emb: torch.Tensor) -> torch.Tensor | float:
+        if not self.training:
+            return self.ema_alpha_eval
+        if self.ema_alpha_min == self.ema_alpha_max:
+            return self.ema_alpha_min
+        return torch.empty(
+            (x_emb.size(0), 1, 1),
+            device=x_emb.device,
+            dtype=x_emb.dtype,
+        ).uniform_(self.ema_alpha_min, self.ema_alpha_max)
+
+    def strm_step(self, x_emb: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        """Run one STRM single-state EMA update."""
+        alpha = self._sample_alpha(x_emb)
+        h_cand = self.net(x_emb + h)
+        return (1.0 - alpha) * h + alpha * h_cand
 
     def forward_step(
         self,
         x_emb: torch.Tensor,
-        y: torch.Tensor,
-        z: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one deep-supervision step and return (y, z, logits, halt_logit)."""
-        # Detach recurrent states between supervision steps (TRM trick for fast CPU training)
-        y, z = self.latent_recursion(x_emb, y, z)
-        logits = self.out_head(y)
-        halt_logit = self.halt_head(y.mean(dim=1)).squeeze(-1)
-        return y.detach(), z.detach(), logits, halt_logit
+        h: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run one deep-supervision step and return (detached_h, logits, halt_logit)."""
+        # Detach recurrent state between supervision steps to keep CPU backward graphs short
+        h = self.strm_step(x_emb, h)
+        logits = self.out_head(h)
+        halt_logit = self.halt_head(h.mean(dim=1)).squeeze(-1)
+        return h.detach(), logits, halt_logit
 
     def compute_loss(
         self,
@@ -139,13 +153,13 @@ class TinyRecursiveModel(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer refinement steps."""
         x_emb = self.token_emb(x) + self.pos_emb
-        y, z = self.init_states(x.size(0), x.device)
+        h = self.init_state(x.size(0), x.device)
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
 
         total_loss = torch.zeros((), device=x.device)
         last_logits = None
         for _ in range(steps):
-            y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
+            h, logits, halt_logit = self.forward_step(x_emb, h)
             ce_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
 
             with torch.no_grad():
@@ -164,8 +178,9 @@ class TinyRecursiveModel(nn.Module):
     def predict(
         self,
         x: torch.Tensor,
-        max_steps: int = 8,
+        max_steps: int = 16,
         halt_threshold: float = 0.85,
+        min_steps: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Iterative test-time refinement with early halting."""
         B = x.size(0)
@@ -175,22 +190,24 @@ class TinyRecursiveModel(nn.Module):
             return final_preds, exit_steps
 
         x_emb = self.token_emb(x) + self.pos_emb
-        y, z = self.init_states(B, x.device)
+        h = self.init_state(B, x.device)
         active_idx = torch.arange(B, device=x.device)
 
         for step in range(1, max_steps + 1):
-            y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
-            preds = logits.argmax(dim=-1)
+            h, logits, halt_logit = self.forward_step(x_emb, h)
 
             if step == max_steps:
-                final_preds[active_idx] = preds
+                final_preds[active_idx] = logits.argmax(dim=-1)
                 break
+
+            if step < min_steps:
+                continue
 
             halt_prob = torch.sigmoid(halt_logit)
             done_mask = halt_prob >= halt_threshold
             if done_mask.any():
                 done_idx = active_idx[done_mask]
-                final_preds[done_idx] = preds[done_mask]
+                final_preds[done_idx] = logits[done_mask].argmax(dim=-1)
                 exit_steps[done_idx] = step
 
                 keep_mask = ~done_mask
@@ -198,7 +215,6 @@ class TinyRecursiveModel(nn.Module):
                     break
                 active_idx = active_idx[keep_mask]
                 x_emb = x_emb[keep_mask]
-                y = y[keep_mask]
-                z = z[keep_mask]
+                h = h[keep_mask]
 
         return final_preds, exit_steps
