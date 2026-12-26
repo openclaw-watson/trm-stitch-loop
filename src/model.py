@@ -13,6 +13,7 @@ STITCH LOOP OPTIMIZATION SURFACE:
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -32,6 +33,9 @@ class RMSNorm(nn.Module):
 
 class AxialConvMixerBlock(nn.Module):
     """2D spatial mixer block: grouped row/column/box mixing via bmm, 3x3 depthwise conv, and channel MLP."""
+
+    _FUSED_FULL_MAX_TOKENS = 49
+    _FUSED_FULL_MAX_BYTES = int(2.6 * 1024 * 1024)
 
     def __init__(
         self,
@@ -75,9 +79,157 @@ class AxialConvMixerBlock(nn.Module):
             nn.Linear(channel_hidden, dim),
         )
 
+        # Plain Python attributes (not registered buffers) so state_dict() stays unchanged.
+        self._fused_spatial_weight: torch.Tensor | None = None
+        self._fused_spatial_bias: torch.Tensor | None = None
+        self._fused_spatial_mode: str | None = None
+        self._fused_cache_key: tuple[object, ...] | None = None
+
+    def _clear_fused_cache(self) -> None:
+        self._fused_spatial_weight = None
+        self._fused_spatial_bias = None
+        self._fused_spatial_mode = None
+        self._fused_cache_key = None
+
+    def train(self, mode: bool = True) -> AxialConvMixerBlock:
+        if mode:
+            self._clear_fused_cache()
+        return super().train(mode)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._clear_fused_cache()
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def _spatial_cache_key(self, x: torch.Tensor) -> tuple[object, ...]:
+        params: tuple[torch.Tensor | None, ...] = (
+            self.row_weight,
+            self.col_weight,
+            self.box_weight,
+            self.dwconv.weight,
+            self.dwconv.bias,
+        )
+        versions = tuple(None if p is None else (id(p), p._version) for p in params)
+        return (x.device, x.dtype, x.shape[1], x.shape[2], x.shape[3], versions)
+
+    def _build_fused_spatial_operator(self, x: torch.Tensor) -> None:
+        _, H, W, D = x.shape
+        G = self.groups
+        C = D // G
+        L = H * W
+        device = x.device
+        dtype = x.dtype
+
+        with torch.inference_mode(False), torch.no_grad():
+            w_grouped = torch.zeros((G, L, L), device=device, dtype=dtype)
+            w_4d = w_grouped.view(G, H, W, H, W)
+
+            row_w = self.row_weight.to(device=device, dtype=dtype)
+            idx_h = torch.arange(H, device=device)
+            w_4d[:, idx_h, :, idx_h, :] += row_w.unsqueeze(0)
+
+            col_w = self.col_weight.to(device=device, dtype=dtype)
+            idx_w = torch.arange(W, device=device)
+            w_4d[:, :, idx_w, :, idx_w] += col_w.unsqueeze(0)
+
+            if self.box_weight is not None and self.box_shape is not None:
+                box_h, box_w = self.box_shape
+                n_br = H // box_h
+                n_bc = W // box_w
+                box_w_4d = self.box_weight.to(device=device, dtype=dtype).view(
+                    G, box_h, box_w, box_h, box_w
+                )
+                for br in range(n_br):
+                    r0 = br * box_h
+                    for bc in range(n_bc):
+                        c0 = bc * box_w
+                        w_4d[
+                            :,
+                            r0 : r0 + box_h,
+                            c0 : c0 + box_w,
+                            r0 : r0 + box_h,
+                            c0 : c0 + box_w,
+                        ] += box_w_4d
+
+            use_full = (
+                L <= self._FUSED_FULL_MAX_TOKENS
+                or D * L * L * 4 <= self._FUSED_FULL_MAX_BYTES
+            )
+            if use_full:
+                w_full = w_grouped.repeat_interleave(C, dim=0)
+                w_full_4d = w_full.view(D, H, W, H, W)
+                dw_w = self.dwconv.weight.to(device=device, dtype=dtype)[:, 0]  # [D, 3, 3]
+                for kr in range(3):
+                    dr = kr - 1
+                    r_out_start = max(0, -dr)
+                    r_out_end = min(H, H - dr)
+                    if r_out_start >= r_out_end:
+                        continue
+                    r_out = torch.arange(r_out_start, r_out_end, device=device)
+                    r_in = r_out + dr
+                    for kc in range(3):
+                        dc = kc - 1
+                        c_out_start = max(0, -dc)
+                        c_out_end = min(W, W - dc)
+                        if c_out_start >= c_out_end:
+                            continue
+                        c_out = torch.arange(c_out_start, c_out_end, device=device)
+                        c_in = c_out + dc
+                        w_full_4d[
+                            :,
+                            r_in[:, None],
+                            c_in[None, :],
+                            r_out[:, None],
+                            c_out[None, :],
+                        ] += dw_w[:, kr, kc].view(D, 1, 1)
+
+                self._fused_spatial_weight = w_full.contiguous()
+                self._fused_spatial_bias = (
+                    self.dwconv.bias.to(device=device, dtype=dtype).view(D, 1, 1).contiguous()
+                    if self.dwconv.bias is not None
+                    else None
+                )
+                self._fused_spatial_mode = "full"
+            else:
+                self._fused_spatial_weight = w_grouped.contiguous()
+                self._fused_spatial_bias = None
+                self._fused_spatial_mode = "grouped"
+
+            self._fused_cache_key = self._spatial_cache_key(x)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, H, W, D]
         B, H, W, D = x.shape
+
+        if not self.training and not torch.is_grad_enabled():
+            cache_key = self._spatial_cache_key(x)
+            if self._fused_cache_key != cache_key or self._fused_spatial_weight is None:
+                self._build_fused_spatial_operator(x)
+
+            norm_x = self.norm_spatial(x)
+            L = H * W
+            if self._fused_spatial_mode == "full":
+                h_flat = norm_x.reshape(B, L, D).permute(2, 0, 1).contiguous()  # [D, B, L]
+                spatial = torch.bmm(h_flat, self._fused_spatial_weight)  # [D, B, L]
+                if self._fused_spatial_bias is not None:
+                    spatial.add_(self._fused_spatial_bias)
+                x = x + spatial.permute(1, 2, 0).reshape(B, H, W, D)
+            else:
+                G = self.groups
+                C = D // G
+                h = norm_x.permute(0, 3, 1, 2).contiguous()  # [B, D, H, W]
+                hg = h.view(B, G, C, L).transpose(0, 1).reshape(G, B * C, L)
+                spatial_g = (
+                    torch.bmm(hg, self._fused_spatial_weight)
+                    .view(G, B, C, H, W)
+                    .transpose(0, 1)
+                    .reshape(B, D, H, W)
+                )
+                spatial = spatial_g + self.dwconv(h)
+                x = x + spatial.permute(0, 2, 3, 1)
+
+            x = x + self.channel_mlp(self.norm_channel(x))
+            return x
+
         G = self.groups
         C = D // G
 
@@ -295,7 +447,7 @@ class TinyRecursiveModel(nn.Module):
             exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
         return total_loss / steps, {"train_exact_batch": exact_acc}
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def predict(
         self,
         x: torch.Tensor,
