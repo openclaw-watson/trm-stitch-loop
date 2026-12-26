@@ -1,28 +1,33 @@
-"""Fast smoke tests for generators, model shapes, and guardrails.
-
-Run locally or in Stitch Loop's cloud sandbox:
-    pytest -q
-"""
+"""Smoke tests for Benchmark v2 generators, domain-agnostic AST guardrail, and OOD resolution invariance."""
 
 from __future__ import annotations
 
 import pytest
-from eval.benchmark import MAX_PARAMS, compute_eval_integrity_hash
-from eval.tasks import TASK_SPECS, _sudoku6_count_solutions, generate_dataset
+from eval.benchmark import MAX_PARAMS, compute_eval_integrity_hash, verify_domain_agnostic_src
+from eval.tasks import TASK_SPECS, _sudoku9_count_solutions, generate_dataset
+
+
+def test_domain_agnostic_src_guardrail() -> None:
+    violations = verify_domain_agnostic_src()
+    assert violations == [], f"Domain-agnostic violations found: {violations}"
 
 
 def test_generators_deterministic_and_valid() -> None:
     for name, spec in TASK_SPECS.items():
-        x1, y1 = generate_dataset(name, count=10, seed=101)
-        x2, y2 = generate_dataset(name, count=10, seed=101)
+        x1, y1 = generate_dataset(name, count=5, seed=101, mode="eval")
+        x2, y2 = generate_dataset(name, count=5, seed=101, mode="eval")
         assert x1 == x2 and y1 == y2
         for x, y in zip(x1, y1):
-            assert len(x) == spec.seq_len
-            assert len(y) == spec.seq_len
+            assert len(x) == spec.eval_seq_len
+            assert len(y) == spec.eval_seq_len
             assert all(0 <= v < spec.vocab_size for v in x)
             assert all(0 <= v < spec.vocab_size for v in y)
-        if name == "sudoku6":
-            assert _sudoku6_count_solutions(x1[0].copy(), limit=2) == 1
+        if name == "sudoku9":
+            assert _sudoku9_count_solutions(x1[0].copy(), limit=2) == 1
+        if name == "maze_ood":
+            tx, ty = generate_dataset(name, count=3, seed=102, mode="train")
+            assert len(tx[0]) == spec.train_seq_len == 81
+            assert len(x1[0]) == spec.eval_seq_len == 225
 
 
 def test_eval_integrity_hash_stable() -> None:
@@ -31,41 +36,25 @@ def test_eval_integrity_hash_stable() -> None:
     assert len(h1) == 64 and h1 == h2
 
 
-def test_model_forward_loss_and_predict_smoke() -> None:
+def test_model_ood_resolution_invariance_smoke() -> None:
     torch = pytest.importorskip("torch")
     from src.model import TinyRecursiveModel
 
-    for name, spec in TASK_SPECS.items():
-        model = TinyRecursiveModel(
-            vocab_size=spec.vocab_size,
-            seq_len=spec.seq_len,
-        )
-        params = sum(p.numel() for p in model.parameters())
-        assert params <= MAX_PARAMS, f"{name} exceeded MAX_PARAMS: {params}"
+    model = TinyRecursiveModel(vocab_size=12)
+    params = sum(p.numel() for p in model.parameters())
+    assert params <= MAX_PARAMS, f"Model exceeded MAX_PARAMS: {params}"
 
-        x = torch.randint(0, spec.vocab_size, (4, spec.seq_len))
-        y = torch.randint(0, spec.vocab_size, (4, spec.seq_len))
-        loss, meta = model.compute_loss(x, y)
-        assert torch.isfinite(loss)
-        loss.backward()
-        assert "train_exact_batch" in meta
+    # Train forward/backward on 9x9
+    x_train = torch.randint(0, 12, (4, 81))
+    y_train = torch.randint(0, 12, (4, 81))
+    loss, meta = model.compute_loss(x_train, y_train, grid_h=9, grid_w=9)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert "train_exact_batch" in meta
 
-        model.eval()
-        preds, exits = model.predict(x, max_steps=3, halt_threshold=0.9)
-        assert preds.shape == x.shape
-        assert exits.shape == (4,)
-
-
-def test_model_default_width_and_shared_state_init() -> None:
-    torch = pytest.importorskip("torch")
-    from src.model import TinyRecursiveModel
-
-    for spec in TASK_SPECS.values():
-        model = TinyRecursiveModel(
-            vocab_size=spec.vocab_size,
-            seq_len=spec.seq_len,
-        )
-        assert model.dim == 96
-        assert model.h_init.shape == (1, 1, 96)
-        h0 = model.init_state(batch_size=3, device=torch.device("cpu"))
-        assert h0.shape == (3, spec.seq_len, 96)
+    # Zero-shot OOD predict on 15x15 with the EXACT SAME model weights
+    model.eval()
+    x_ood = torch.randint(0, 12, (3, 225))
+    preds, exits = model.predict(x_ood, grid_h=15, grid_w=15, max_steps=4, min_steps=2)
+    assert preds.shape == (3, 225)
+    assert exits.shape == (3,)

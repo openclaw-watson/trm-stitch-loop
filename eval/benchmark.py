@@ -1,16 +1,18 @@
-"""Immutable benchmark harness for Tiny Recursive Model (TRM/STRM) on CPU.
+"""Benchmark v2 Immutable Harness: Universal Domain-Agnostic Recursive Reasoning.
 
 DO NOT MODIFY THIS FILE DURING STITCH LOOP RUNS.
-CI checks eval/ integrity hashes before trusting any score.
-
-Usage:
-    python -m eval.benchmark --split dev --tasks sudoku6 maze arc_mini
-    python -m eval.benchmark --split holdout --holdout-seed 991234 --output metrics/latest.json
+Enforces:
+1. eval/ integrity hash
+2. Strict domain-agnosticism in src/ (AST check forbids task-name branching & eval.tasks imports)
+3. Opaque training interface: src/ receives ONLY (train_x, train_y, grid_h, grid_w, vocab_size)
+4. Model size (<= 2M params), wall-clock train budget (90s/task), and CPU infer latency (<= 80ms/puzzle)
+5. Zero-shot OOD size extrapolation on maze_ood (train 9x9 -> eval 15x15)
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -26,8 +28,19 @@ from eval.tasks import TASK_SPECS, generate_dataset
 
 # Guardrail ceilings enforced on every PR
 MAX_PARAMS = 2_000_000
-MAX_INFER_MS_PER_PUZZLE = 50.0
-DEV_SEED_BASE = 20260000
+MAX_INFER_MS_PER_PUZZLE = 80.0
+DEV_SEED_BASE = 20262000
+
+_FORBIDDEN_TASK_STRINGS = (
+    "sudoku",
+    "maze",
+    "arc_comp",
+    "arc_mini",
+    "maze_ood",
+    "sudoku6",
+    "sudoku9",
+    "maze15",
+)
 
 
 def _git_sha() -> str:
@@ -50,6 +63,38 @@ def compute_eval_integrity_hash() -> str:
     return h.hexdigest()
 
 
+def verify_domain_agnostic_src() -> list[str]:
+    """Static AST check ensuring src/ contains zero task-specific branching or eval.tasks imports."""
+    src_dir = Path(__file__).resolve().parent.parent / "src"
+    violations: list[str] = []
+    for py_file in sorted(src_dir.glob("*.py")):
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(py_file))
+        for node in ast.walk(tree):
+            # Disallow importing eval.tasks (training data is supplied directly by eval/benchmark.py)
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("eval"):
+                violations.append(f"{py_file.name}:{node.lineno}: forbidden import from '{node.module}'")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("eval"):
+                        violations.append(f"{py_file.name}:{node.lineno}: forbidden import '{alias.name}'")
+            # Disallow string literals referencing task names (ignore module/function docstrings)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                low = node.value.lower()
+                # Skip multi-line docstrings / comments that merely explain the benchmark
+                if "\n" in node.value or len(node.value) > 40:
+                    continue
+                for bad in _FORBIDDEN_TASK_STRINGS:
+                    if bad in low:
+                        violations.append(
+                            f"{py_file.name}:{node.lineno}: task-specific string literal {node.value!r} forbidden in v2"
+                        )
+            # Disallow accessing `.name` on spec objects or branching on task names
+            elif isinstance(node, ast.Attribute) and node.attr in ("task_name", "maze_loss_mode", "box_shape"):
+                violations.append(f"{py_file.name}:{node.lineno}: task-specific attribute '.{node.attr}' forbidden in v2")
+    return violations
+
+
 def _score_model_on_split(
     model: Any,
     task_name: str,
@@ -65,14 +110,19 @@ def _score_model_on_split(
     spec = TASK_SPECS[task_name]
     n_eval = spec.num_dev_eval if split == "dev" else spec.num_holdout_eval
 
-    eval_x, eval_y = generate_dataset(task_name, count=n_eval, seed=eval_seed)
+    eval_x, eval_y = generate_dataset(task_name, count=n_eval, seed=eval_seed, mode="eval")
     x_tensor = torch.tensor(eval_x, dtype=torch.long)
     y_tensor = torch.tensor(eval_y, dtype=torch.long)
 
     model.eval()
     t_inf0 = time.perf_counter()
     with torch.no_grad():
-        preds, infer_meta = predict_batch(model, x_tensor, spec=spec)
+        preds, infer_meta = predict_batch(
+            model,
+            x_tensor,
+            grid_h=spec.eval_h,
+            grid_w=spec.eval_w,
+        )
     infer_total_sec = time.perf_counter() - t_inf0
     infer_ms_per_puzzle = (infer_total_sec * 1000.0) / n_eval
 
@@ -84,17 +134,18 @@ def _score_model_on_split(
     token_accuracy = cell_correct.float().mean().item()
 
     extra_metrics: dict[str, Any] = {}
-    if task_name == "sudoku6":
+    if task_name == "sudoku9":
         blank_mask = (x_tensor == 0)
         extra_metrics["blank_cell_accuracy"] = cell_correct[blank_mask].float().mean().item()
-    elif task_name == "maze":
+    elif task_name in ("maze15", "maze_ood"):
         path_mask = (y_tensor == 4)
         pred_path = (preds == 4)
         tp = (path_mask & pred_path).sum().item()
         fp = ((~path_mask) & pred_path).sum().item()
         fn = (path_mask & (~pred_path)).sum().item()
-        f1 = (2 * tp) / max(1, 2 * tp + fp + fn)
-        extra_metrics["path_f1"] = f1
+        extra_metrics["path_f1"] = (2 * tp) / max(1, 2 * tp + fp + fn)
+        if task_name == "maze_ood":
+            extra_metrics["ood_size"] = f"{spec.train_h}x{spec.train_w}->{spec.eval_h}x{spec.eval_w}"
 
     guardrail_pass = (
         param_count <= MAX_PARAMS
@@ -123,14 +174,26 @@ def evaluate_task(
     train_seed: int,
     budget_override: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    from src.train import train_model_for_task
+    import torch
+    from src.train import train_model
 
     spec = TASK_SPECS[task_name]
     train_budget = budget_override if budget_override is not None else spec.train_budget_sec
 
+    # Fixed standardized training set generated by eval/ (not charged against train budget)
+    data_seed = train_seed * 7919 + 13
+    tr_x_list, tr_y_list = generate_dataset(task_name, count=spec.num_train, seed=data_seed, mode="train")
+    train_x = torch.tensor(tr_x_list, dtype=torch.long)
+    train_y = torch.tensor(tr_y_list, dtype=torch.long)
+
+    # Pass ONLY opaque tensor data + grid dims + vocab size (no task name!)
     t0 = time.perf_counter()
-    model, train_meta = train_model_for_task(
-        spec=spec,
+    model, train_meta = train_model(
+        train_x=train_x,
+        train_y=train_y,
+        grid_h=spec.train_h,
+        grid_w=spec.train_w,
+        vocab_size=spec.vocab_size,
         train_budget_sec=train_budget,
         seed=train_seed,
     )
@@ -167,6 +230,7 @@ def _build_summary(split: str, task_results: list[dict[str, Any]]) -> dict[str, 
     all_pass = all(r["guardrail_pass"] for r in task_results)
 
     return {
+        "benchmark_version": "v2-universal",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "git_sha": _git_sha(),
         "split": split,
@@ -186,9 +250,9 @@ def _build_summary(split: str, task_results: list[dict[str, Any]]) -> dict[str, 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TRM Stitch Loop CPU Benchmark")
+    parser = argparse.ArgumentParser(description="TRM Stitch Loop Benchmark v2 (Universal CPU Suite)")
     parser.add_argument("--split", choices=["dev", "holdout", "both"], default="dev")
-    parser.add_argument("--tasks", nargs="+", default=["sudoku6", "maze", "arc_mini"])
+    parser.add_argument("--tasks", nargs="+", default=["sudoku9", "maze15", "maze_ood", "arc_comp"])
     parser.add_argument("--holdout-seed", type=int, default=None)
     parser.add_argument("--train-seed", type=int, default=42)
     parser.add_argument("--budget-sec", type=float, default=None, help="Override per-task CPU train budget")
@@ -196,6 +260,13 @@ def main() -> int:
     parser.add_argument("--output-dir", type=str, default=None, help="Write <split>_latest.json into this directory")
     parser.add_argument("--append-history", type=str, default=None, help="Append JSONL record to history file")
     args = parser.parse_args()
+
+    violations = verify_domain_agnostic_src()
+    if violations:
+        print("ERROR: Domain-agnostic guardrail violated in src/:", file=sys.stderr)
+        for v in violations:
+            print(f"  - {v}", file=sys.stderr)
+        return 3
 
     env_seed = os.environ.get("HOLDOUT_SEED")
     holdout_base = args.holdout_seed if args.holdout_seed is not None else (int(env_seed) if env_seed else None)

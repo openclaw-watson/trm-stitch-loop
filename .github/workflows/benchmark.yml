@@ -52,7 +52,7 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install numpy pytest
 
-      - name: Run Smoke Tests
+      - name: Run Smoke Tests & Domain-Agnostic AST Check
         run: python -m pytest -q
 
       - name: Run Dev & Secret-Seeded Holdout Benchmark
@@ -70,7 +70,7 @@ jobs:
           from pathlib import Path
 
           Path("metrics").mkdir(parents=True, exist_ok=True)
-          lines = ["## TRM Stitch Loop CPU Scorecard", ""]
+          lines = ["## TRM Stitch Loop CPU Scorecard (Benchmark v2 — Universal)", ""]
           for label, path in [("Dev Split", Path("metrics/dev_latest.json")), ("Holdout Split (Official Reflect Metric)", Path("metrics/holdout_latest.json"))]:
               if not path.exists():
                   continue
