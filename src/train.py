@@ -78,7 +78,7 @@ def train_model(
                 pg["lr"] = lr
 
             optimizer.zero_grad(set_to_none=True)
-            loss, batch_meta = model.compute_loss(bx, by, grid_h=grid_h, grid_w=grid_w)
+            loss, batch_meta = model.compute_loss(bx, by, grid_h=grid_h, grid_w=grid_w, progress=progress)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model_params, 1.0)
             optimizer.step()

@@ -13,6 +13,8 @@ STITCH LOOP RESEARCH SURFACE (ALL CHANGES MUST BE DOMAIN-AGNOSTIC):
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -89,12 +91,27 @@ class TinyRecursiveModel(nn.Module):
         ema_alpha_min: float = 0.3,
         ema_alpha_max: float = 0.7,
         ema_alpha_eval: float = 0.5,
+        changed_weight_beta: float = 0.65,
+        changed_weight_max: float = 4.0,
+        changed_weight_final: float = 1.25,
+        changed_weight_anneal_start: float = 0.7,
     ) -> None:
         super().__init__()
         if not (0.0 < ema_alpha_min <= ema_alpha_max <= 1.0):
             raise ValueError(f"Expected 0 < ema_alpha_min <= ema_alpha_max <= 1, got [{ema_alpha_min}, {ema_alpha_max}]")
         if not (0.0 < ema_alpha_eval <= 1.0):
             raise ValueError(f"Expected 0 < ema_alpha_eval <= 1, got {ema_alpha_eval}")
+        if changed_weight_beta < 0.0:
+            raise ValueError(f"Expected changed_weight_beta >= 0, got {changed_weight_beta}")
+        if changed_weight_max < 1.0:
+            raise ValueError(f"Expected changed_weight_max >= 1.0, got {changed_weight_max}")
+        if not (1.0 <= changed_weight_final <= changed_weight_max):
+            raise ValueError(
+                f"Expected 1.0 <= changed_weight_final <= changed_weight_max, "
+                f"got {changed_weight_final} vs {changed_weight_max}"
+            )
+        if not (0.0 <= changed_weight_anneal_start <= 1.0):
+            raise ValueError(f"Expected 0.0 <= changed_weight_anneal_start <= 1.0, got {changed_weight_anneal_start}")
 
         self.vocab_size = vocab_size
         self.dim = dim
@@ -103,6 +120,10 @@ class TinyRecursiveModel(nn.Module):
         self.ema_alpha_min = ema_alpha_min
         self.ema_alpha_max = ema_alpha_max
         self.ema_alpha_eval = ema_alpha_eval
+        self.changed_weight_beta = changed_weight_beta
+        self.changed_weight_max = changed_weight_max
+        self.changed_weight_final = changed_weight_final
+        self.changed_weight_anneal_start = changed_weight_anneal_start
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.h_init = nn.Parameter(torch.randn(1, 1, 1, dim) * 0.02)
@@ -141,6 +162,23 @@ class TinyRecursiveModel(nn.Module):
         halt_logit = self.halt_head(h.mean(dim=(1, 2))).squeeze(-1)  # [B]
         return h.detach(), logits, halt_logit
 
+    def _compute_changed_weight(self, changed_mask: torch.Tensor, progress: float = 0.0) -> float:
+        """Compute smooth, bounded inverse-sparsity weight for changed cells with late annealing."""
+        if changed_mask.numel() == 0:
+            return 1.0
+        changed_frac = float(changed_mask.float().mean().item())
+        p = max(1e-3, min(1.0 - 1e-6, changed_frac))
+        raw_ratio = (1.0 - p) / p
+        w_target = min(self.changed_weight_max, max(1.0, raw_ratio**self.changed_weight_beta))
+
+        prog = min(1.0, max(0.0, float(progress)))
+        if prog <= self.changed_weight_anneal_start or self.changed_weight_anneal_start >= 1.0:
+            return w_target
+        w_end = min(w_target, self.changed_weight_final)
+        t = (prog - self.changed_weight_anneal_start) / (1.0 - self.changed_weight_anneal_start)
+        decay = 0.5 * (1.0 + math.cos(math.pi * t))
+        return w_end + (w_target - w_end) * decay
+
     def compute_loss(
         self,
         x: torch.Tensor,
@@ -148,23 +186,33 @@ class TinyRecursiveModel(nn.Module):
         grid_h: int,
         grid_w: int,
         n_sup_steps: int | None = None,
+        progress: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Deep supervision loss across outer STRM steps."""
+        """Deep supervision loss across outer STRM steps with sparsity-adaptive cell weighting."""
         B = x.size(0)
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
         h = self.init_state(B, grid_h, grid_w, x.device)
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
 
+        flat_targets = targets.reshape(-1)
+        with torch.no_grad():
+            changed_mask = flat_targets != x.reshape(-1)
+            changed_w = self._compute_changed_weight(changed_mask, progress=progress)
+            cell_weights = 1.0 + (changed_w - 1.0) * changed_mask.to(x_emb.dtype)
+            weight_denom = cell_weights.sum().clamp_min(1e-6)
+
         total_loss = torch.zeros((), device=x.device)
         last_logits = None
         for _ in range(steps):
             h, logits, halt_logit = self.forward_step(x_emb, h)
             flat_logits = logits.reshape(B, grid_h * grid_w, self.vocab_size)
-            ce_loss = F.cross_entropy(
+            per_cell_ce = F.cross_entropy(
                 flat_logits.reshape(-1, self.vocab_size),
-                targets.reshape(-1),
+                flat_targets,
+                reduction="none",
             )
+            ce_loss = (per_cell_ce * cell_weights).sum() / weight_denom
             with torch.no_grad():
                 exact_ok = (flat_logits.argmax(dim=-1) == targets).all(dim=1).float()
             halt_loss = F.binary_cross_entropy_with_logits(halt_logit, exact_ok)
@@ -174,7 +222,10 @@ class TinyRecursiveModel(nn.Module):
         assert last_logits is not None
         with torch.no_grad():
             exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
-        return total_loss / steps, {"train_exact_batch": exact_acc}
+        return total_loss / steps, {
+            "train_exact_batch": exact_acc,
+            "changed_cell_weight": changed_w,
+        }
 
     @torch.no_grad()
     def predict(
