@@ -50,46 +50,25 @@ def compute_eval_integrity_hash() -> str:
     return h.hexdigest()
 
 
-def evaluate_task(
+def _score_model_on_split(
+    model: Any,
     task_name: str,
     split: str,
     eval_seed: int,
-    train_seed: int,
-    budget_override: float | None = None,
+    param_count: int,
+    train_wall_sec: float,
+    train_meta: dict[str, Any],
 ) -> dict[str, Any]:
     import torch
     from src.infer import predict_batch
-    from src.train import train_model_for_task
 
     spec = TASK_SPECS[task_name]
-    train_budget = budget_override if budget_override is not None else spec.train_budget_sec
     n_eval = spec.num_dev_eval if split == "dev" else spec.num_holdout_eval
 
-    # 1. Train model from scratch on CPU within wall-clock budget
-    t0 = time.perf_counter()
-    model, train_meta = train_model_for_task(
-        spec=spec,
-        train_budget_sec=train_budget,
-        seed=train_seed,
-    )
-    train_wall_sec = time.perf_counter() - t0
-
-    param_count = sum(p.numel() for p in model.parameters())
-    if param_count > MAX_PARAMS:
-        raise RuntimeError(
-            f"Guardrail violated on {task_name}: param_count={param_count:,} > {MAX_PARAMS:,}"
-        )
-    if train_wall_sec > train_budget * 1.15 + 5.0:
-        raise RuntimeError(
-            f"Guardrail violated on {task_name}: train_wall_sec={train_wall_sec:.1f}s exceeded budget {train_budget:.1f}s"
-        )
-
-    # 2. Generate unseen evaluation split
     eval_x, eval_y = generate_dataset(task_name, count=n_eval, seed=eval_seed)
     x_tensor = torch.tensor(eval_x, dtype=torch.long)
     y_tensor = torch.tensor(eval_y, dtype=torch.long)
 
-    # 3. Run inference on CPU and time it
     model.eval()
     t_inf0 = time.perf_counter()
     with torch.no_grad():
@@ -104,7 +83,6 @@ def evaluate_task(
     exact_match = cell_correct.all(dim=1).float().mean().item()
     token_accuracy = cell_correct.float().mean().item()
 
-    # For Sudoku, also compute blank-cell accuracy (harder signal than full grid)
     extra_metrics: dict[str, Any] = {}
     if task_name == "sudoku6":
         blank_mask = (x_tensor == 0)
@@ -139,56 +117,59 @@ def evaluate_task(
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="TRM Stitch Loop CPU Benchmark")
-    parser.add_argument("--split", choices=["dev", "holdout"], default="dev")
-    parser.add_argument("--tasks", nargs="+", default=["sudoku6", "maze", "arc_mini"])
-    parser.add_argument("--holdout-seed", type=int, default=None)
-    parser.add_argument("--train-seed", type=int, default=42)
-    parser.add_argument("--budget-sec", type=float, default=None, help="Override per-task CPU train budget")
-    parser.add_argument("--output", type=str, default=None, help="Write JSON summary to this path")
-    parser.add_argument("--append-history", type=str, default=None, help="Append JSONL record to history file")
-    args = parser.parse_args()
+def evaluate_task(
+    task_name: str,
+    splits: list[tuple[str, int]],
+    train_seed: int,
+    budget_override: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    from src.train import train_model_for_task
 
-    if args.split == "holdout":
-        env_seed = os.environ.get("HOLDOUT_SEED")
-        base_seed = args.holdout_seed if args.holdout_seed is not None else (int(env_seed) if env_seed else None)
-        if base_seed is None:
-            print("ERROR: --split holdout requires --holdout-seed or HOLDOUT_SEED env var.", file=sys.stderr)
-            return 2
-    else:
-        base_seed = DEV_SEED_BASE
+    spec = TASK_SPECS[task_name]
+    train_budget = budget_override if budget_override is not None else spec.train_budget_sec
 
-    task_results: list[dict[str, Any]] = []
-    for idx, task_name in enumerate(args.tasks):
-        eval_seed = base_seed + idx * 1009 + 17
-        print(f"\n=== Running task: {task_name} (split={args.split}) ===", flush=True)
-        res = evaluate_task(
+    t0 = time.perf_counter()
+    model, train_meta = train_model_for_task(
+        spec=spec,
+        train_budget_sec=train_budget,
+        seed=train_seed,
+    )
+    train_wall_sec = time.perf_counter() - t0
+
+    param_count = sum(p.numel() for p in model.parameters())
+    if param_count > MAX_PARAMS:
+        raise RuntimeError(
+            f"Guardrail violated on {task_name}: param_count={param_count:,} > {MAX_PARAMS:,}"
+        )
+    if train_wall_sec > train_budget * 1.15 + 5.0:
+        raise RuntimeError(
+            f"Guardrail violated on {task_name}: train_wall_sec={train_wall_sec:.1f}s exceeded budget {train_budget:.1f}s"
+        )
+
+    return {
+        split_name: _score_model_on_split(
+            model=model,
             task_name=task_name,
-            split=args.split,
+            split=split_name,
             eval_seed=eval_seed,
-            train_seed=args.train_seed + idx * 31,
-            budget_override=args.budget_sec,
+            param_count=param_count,
+            train_wall_sec=train_wall_sec,
+            train_meta=train_meta,
         )
-        task_results.append(res)
-        print(
-            f"[{task_name}] exact_match={res['exact_match']*100:.2f}% | "
-            f"token_acc={res['token_accuracy']*100:.2f}% | "
-            f"params={res['param_count']:,} | "
-            f"train={res['train_wall_sec']}s | "
-            f"infer={res['infer_ms_per_puzzle']:.2f}ms/puzzle",
-            flush=True,
-        )
+        for split_name, eval_seed in splits
+    }
 
+
+def _build_summary(split: str, task_results: list[dict[str, Any]]) -> dict[str, Any]:
     mean_exact = sum(r["exact_match"] for r in task_results) / len(task_results)
     mean_token = sum(r["token_accuracy"] for r in task_results) / len(task_results)
     mean_infer_ms = sum(r["infer_ms_per_puzzle"] for r in task_results) / len(task_results)
     all_pass = all(r["guardrail_pass"] for r in task_results)
 
-    summary = {
+    return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "git_sha": _git_sha(),
-        "split": args.split,
+        "split": split,
         "eval_integrity_sha256": compute_eval_integrity_hash(),
         "machine": {
             "platform": platform.platform(),
@@ -203,19 +184,84 @@ def main() -> int:
         "tasks": {r["task"]: r for r in task_results},
     }
 
-    print("\n=== SUMMARY ===")
-    print(json.dumps(summary, indent=2))
 
-    if args.output:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(summary, indent=2) + "\n")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="TRM Stitch Loop CPU Benchmark")
+    parser.add_argument("--split", choices=["dev", "holdout", "both"], default="dev")
+    parser.add_argument("--tasks", nargs="+", default=["sudoku6", "maze", "arc_mini"])
+    parser.add_argument("--holdout-seed", type=int, default=None)
+    parser.add_argument("--train-seed", type=int, default=42)
+    parser.add_argument("--budget-sec", type=float, default=None, help="Override per-task CPU train budget")
+    parser.add_argument("--output", type=str, default=None, help="Write JSON summary (single split)")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write <split>_latest.json into this directory")
+    parser.add_argument("--append-history", type=str, default=None, help="Append JSONL record to history file")
+    args = parser.parse_args()
 
-    if args.append_history:
-        hist_path = Path(args.append_history)
-        hist_path.parent.mkdir(parents=True, exist_ok=True)
-        with hist_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(summary) + "\n")
+    env_seed = os.environ.get("HOLDOUT_SEED")
+    holdout_base = args.holdout_seed if args.holdout_seed is not None else (int(env_seed) if env_seed else None)
+
+    active_splits: list[str]
+    if args.split == "both":
+        active_splits = ["dev", "holdout"] if holdout_base is not None else ["dev"]
+        if holdout_base is None:
+            print("WARNING: HOLDOUT_SEED not set; running dev split only.", file=sys.stderr)
+    elif args.split == "holdout":
+        if holdout_base is None:
+            print("ERROR: --split holdout requires --holdout-seed or HOLDOUT_SEED env var.", file=sys.stderr)
+            return 2
+        active_splits = ["holdout"]
+    else:
+        active_splits = ["dev"]
+
+    per_split_results: dict[str, list[dict[str, Any]]] = {s: [] for s in active_splits}
+
+    for idx, task_name in enumerate(args.tasks):
+        split_seeds: list[tuple[str, int]] = []
+        for s in active_splits:
+            base = DEV_SEED_BASE if s == "dev" else int(holdout_base)  # type: ignore[arg-type]
+            split_seeds.append((s, base + idx * 1009 + 17))
+
+        print(f"\n=== Training & evaluating task: {task_name} (splits={active_splits}) ===", flush=True)
+        res_map = evaluate_task(
+            task_name=task_name,
+            splits=split_seeds,
+            train_seed=args.train_seed + idx * 31,
+            budget_override=args.budget_sec,
+        )
+        for s in active_splits:
+            res = res_map[s]
+            per_split_results[s].append(res)
+            print(
+                f"[{task_name} | {s:7s}] exact_match={res['exact_match']*100:.2f}% | "
+                f"token_acc={res['token_accuracy']*100:.2f}% | "
+                f"params={res['param_count']:,} | "
+                f"train={res['train_wall_sec']}s | "
+                f"infer={res['infer_ms_per_puzzle']:.2f}ms/puzzle",
+                flush=True,
+            )
+
+    all_pass = True
+    for s in active_splits:
+        summary = _build_summary(s, per_split_results[s])
+        all_pass = all_pass and bool(summary["all_guardrails_pass"])
+        print(f"\n=== SUMMARY ({s}) ===")
+        print(json.dumps(summary, indent=2))
+
+        if args.output and len(active_splits) == 1:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, indent=2) + "\n")
+
+        if args.output_dir:
+            out_dir = Path(args.output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{s}_latest.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+        if args.append_history:
+            hist_path = Path(args.append_history)
+            hist_path.parent.mkdir(parents=True, exist_ok=True)
+            with hist_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(summary) + "\n")
 
     return 0 if all_pass else 1
 

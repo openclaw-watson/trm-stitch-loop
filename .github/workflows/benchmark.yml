@@ -55,22 +55,12 @@ jobs:
       - name: Run Smoke Tests
         run: pytest -q
 
-      - name: Run Dev Benchmark
-        run: |
-          BUDGET="${{ inputs.budget_sec || '90' }}"
-          python -m eval.benchmark --split dev --budget-sec "$BUDGET" --output metrics/dev_latest.json
-
-      - name: Run Secret-Seeded Holdout Benchmark
+      - name: Run Dev & Secret-Seeded Holdout Benchmark
         env:
           HOLDOUT_SEED: ${{ secrets.HOLDOUT_SEED }}
         run: |
-          BUDGET="${{ inputs.budget_sec || '90' }}"
-          if [ -z "$HOLDOUT_SEED" ]; then
-            echo "WARNING: HOLDOUT_SEED repository secret is not set; skipping holdout split."
-            echo "Set Settings -> Secrets and variables -> Actions -> HOLDOUT_SEED to enable anti-overfitting holdout scoring."
-          else
-            python -m eval.benchmark --split holdout --budget-sec "$BUDGET" --output metrics/holdout_latest.json
-          fi
+          BUDGET="${{ github.event.inputs.budget_sec || '90' }}"
+          python -m eval.benchmark --split both --budget-sec "$BUDGET" --output-dir metrics
 
       - name: Publish Scorecard Summary
         if: always()
@@ -79,6 +69,7 @@ jobs:
           import json, os
           from pathlib import Path
 
+          Path("metrics").mkdir(parents=True, exist_ok=True)
           lines = ["## TRM Stitch Loop CPU Scorecard", ""]
           for label, path in [("Dev Split", Path("metrics/dev_latest.json")), ("Holdout Split (Official Reflect Metric)", Path("metrics/holdout_latest.json"))]:
               if not path.exists():
@@ -134,12 +125,19 @@ jobs:
         with:
           name: trm-benchmark-metrics-${{ github.sha }}
           path: metrics/
+          if-no-files-found: ignore
 
       - name: Emit Telemetry Webhook (Optional for Stitch Loop Reflect)
-        if: always() && secrets.STITCH_TELEMETRY_WEBHOOK != ''
+        if: always()
         env:
           WEBHOOK_URL: ${{ secrets.STITCH_TELEMETRY_WEBHOOK }}
         run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "STITCH_TELEMETRY_WEBHOOK not configured; skipping webhook push."
+            exit 0
+          fi
           TARGET="metrics/holdout_latest.json"
           [ -f "$TARGET" ] || TARGET="metrics/dev_latest.json"
-          curl -sS -X POST -H "Content-Type: application/json" --data-binary @"$TARGET" "$WEBHOOK_URL"
+          if [ -f "$TARGET" ]; then
+            curl -sS -X POST -H "Content-Type: application/json" --data-binary @"$TARGET" "$WEBHOOK_URL"
+          fi
