@@ -12,9 +12,31 @@ STITCH LOOP OPTIMIZATION SURFACE:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def _resolve_grid_shape(
+    seq_len: int,
+    grid_h: int | None,
+    grid_w: int | None,
+) -> tuple[int, int] | None:
+    """Resolve 2D grid dimensions or return None to fall back to 1D mixing."""
+    if grid_h is None and grid_w is None:
+        side = math.isqrt(seq_len)
+        if side > 0 and side * side == seq_len:
+            return side, side
+        return None
+    if grid_h is None or grid_w is None:
+        raise ValueError("grid_h and grid_w must either both be provided or both be None")
+    if grid_h <= 0 or grid_w <= 0 or grid_h * grid_w != seq_len:
+        raise ValueError(
+            f"Invalid grid dimensions ({grid_h}, {grid_w}) for seq_len={seq_len}"
+        )
+    return grid_h, grid_w
 
 
 class RMSNorm(nn.Module):
@@ -29,19 +51,49 @@ class RMSNorm(nn.Module):
 
 
 class MixerBlock(nn.Module):
-    """Single 1D MLP-Mixer block (token-mixing + channel-mixing)."""
+    """Single MLP-Mixer block (2D axial token-mixing or 1D fallback + channel-mixing)."""
 
-    def __init__(self, seq_len: int, dim: int, token_expansion: float = 2.0, channel_expansion: float = 2.0) -> None:
+    def __init__(
+        self,
+        seq_len: int,
+        dim: int,
+        token_expansion: float = 2.0,
+        channel_expansion: float = 2.0,
+        grid_h: int | None = None,
+        grid_w: int | None = None,
+    ) -> None:
         super().__init__()
-        token_hidden = max(16, int(seq_len * token_expansion))
+        grid_shape = _resolve_grid_shape(seq_len, grid_h, grid_w)
+        self.grid_h: int | None = grid_shape[0] if grid_shape is not None else None
+        self.grid_w: int | None = grid_shape[1] if grid_shape is not None else None
+
         channel_hidden = max(32, int(dim * channel_expansion))
 
         self.norm1 = RMSNorm(dim)
-        self.token_mlp = nn.Sequential(
-            nn.Linear(seq_len, token_hidden),
-            nn.GELU(),
-            nn.Linear(token_hidden, seq_len),
-        )
+        if grid_shape is not None:
+            h_len, w_len = grid_shape
+            row_hidden = max(16, int(w_len * token_expansion))
+            col_hidden = max(16, int(h_len * token_expansion))
+            self.row_mlp = nn.Sequential(
+                nn.Linear(w_len, row_hidden),
+                nn.GELU(),
+                nn.Linear(row_hidden, w_len),
+            )
+            self.col_mlp = nn.Sequential(
+                nn.Linear(h_len, col_hidden),
+                nn.GELU(),
+                nn.Linear(col_hidden, h_len),
+            )
+            self.token_mlp: nn.Sequential | None = None
+        else:
+            token_hidden = max(16, int(seq_len * token_expansion))
+            self.row_mlp = None
+            self.col_mlp = None
+            self.token_mlp = nn.Sequential(
+                nn.Linear(seq_len, token_hidden),
+                nn.GELU(),
+                nn.Linear(token_hidden, seq_len),
+            )
 
         self.norm2 = RMSNorm(dim)
         self.channel_mlp = nn.Sequential(
@@ -51,18 +103,43 @@ class MixerBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Token mixing: [B, L, D] -> [B, D, L] -> MLP -> [B, L, D]
-        h = self.norm1(x).transpose(1, 2)
-        x = x + self.token_mlp(h).transpose(1, 2)
+        if self.grid_h is not None and self.grid_w is not None:
+            B, L, D = x.shape
+            h = self.norm1(x).view(B, self.grid_h, self.grid_w, D)
+            # Row mixing across width W: [B, H, W, D] -> [B, H, D, W] -> row_mlp -> [B, H, W, D]
+            row_out = self.row_mlp(h.transpose(2, 3)).transpose(2, 3)
+            # Column mixing across height H: [B, H, W, D] -> [B, D, W, H] -> col_mlp -> [B, H, W, D]
+            col_out = self.col_mlp(h.transpose(1, 3)).transpose(1, 3)
+            x = (x.reshape(B, self.grid_h, self.grid_w, D) + row_out + col_out).view(B, L, D)
+        else:
+            assert self.token_mlp is not None
+            # 1D token mixing fallback: [B, L, D] -> [B, D, L] -> MLP -> [B, L, D]
+            h = self.norm1(x).transpose(1, 2)
+            x = x + self.token_mlp(h).transpose(1, 2)
         # Channel mixing
         x = x + self.channel_mlp(self.norm2(x))
         return x
 
 
 class MLPMixer1D(nn.Module):
-    def __init__(self, seq_len: int, dim: int, depth: int = 2) -> None:
+    def __init__(
+        self,
+        seq_len: int,
+        dim: int,
+        depth: int = 2,
+        grid_h: int | None = None,
+        grid_w: int | None = None,
+    ) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([MixerBlock(seq_len=seq_len, dim=dim) for _ in range(depth)])
+        grid_shape = _resolve_grid_shape(seq_len, grid_h, grid_w)
+        resolved_h = grid_shape[0] if grid_shape is not None else None
+        resolved_w = grid_shape[1] if grid_shape is not None else None
+        self.blocks = nn.ModuleList(
+            [
+                MixerBlock(seq_len=seq_len, dim=dim, grid_h=resolved_h, grid_w=resolved_w)
+                for _ in range(depth)
+            ]
+        )
         self.final_norm = RMSNorm(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -82,27 +159,38 @@ class TinyRecursiveModel(nn.Module):
         depth: int = 2,
         n_latent_steps: int = 4,
         n_sup_steps: int = 4,
+        grid_h: int | None = None,
+        grid_w: int | None = None,
     ) -> None:
         super().__init__()
+        grid_shape = _resolve_grid_shape(seq_len, grid_h, grid_w)
         self.vocab_size = vocab_size
         self.seq_len = seq_len
         self.dim = dim
         self.n_latent_steps = n_latent_steps
         self.n_sup_steps = n_sup_steps
+        self.grid_h: int | None = grid_shape[0] if grid_shape is not None else None
+        self.grid_w: int | None = grid_shape[1] if grid_shape is not None else None
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.pos_emb = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
 
-        self.y_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
-        self.z_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
+        self.y_init = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
+        self.z_init = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
 
-        self.net = MLPMixer1D(seq_len=seq_len, dim=dim, depth=depth)
+        self.net = MLPMixer1D(
+            seq_len=seq_len,
+            dim=dim,
+            depth=depth,
+            grid_h=self.grid_h,
+            grid_w=self.grid_w,
+        )
         self.out_head = nn.Linear(dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
 
     def init_states(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        y = self.y_init.expand(batch_size, -1, -1).to(device)
-        z = self.z_init.expand(batch_size, -1, -1).to(device)
+        y = self.y_init.expand(batch_size, self.seq_len, self.dim).to(device)
+        z = self.z_init.expand(batch_size, self.seq_len, self.dim).to(device)
         return y, z
 
     def latent_recursion(

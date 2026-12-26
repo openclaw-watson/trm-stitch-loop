@@ -43,6 +43,8 @@ def train_model_for_task(
         depth=2,
         n_latent_steps=4,
         n_sup_steps=4,
+        grid_h=spec.grid_h,
+        grid_w=spec.grid_w,
     ).to(device)
 
     optimizer = torch.optim.AdamW(
