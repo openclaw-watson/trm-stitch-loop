@@ -37,15 +37,19 @@ def train_model(
         dim=128,
         depth=2,
         n_sup_steps=6,
-        ema_alpha_min=0.3,
-        ema_alpha_max=0.7,
-        ema_alpha_eval=0.5,
+        ema_alpha_min=0.05,
+        ema_alpha_max=0.85,
+        alpha_jitter_std=0.35,
     ).to(device)
 
+    decay_params = [p for n, p in model.named_parameters() if n != "log_alpha_c"]
+    no_decay_params = [p for n, p in model.named_parameters() if n == "log_alpha_c"]
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        [
+            {"params": decay_params, "weight_decay": 0.05},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=3e-3,
-        weight_decay=0.05,
         betas=(0.9, 0.95),
     )
 

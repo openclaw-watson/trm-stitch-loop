@@ -24,8 +24,8 @@ def predict_batch(
 
     # Scale max_steps mildly with grid perimeter for OOD size extrapolation
     max_steps = max(12, min(24, grid_h + grid_w))
-    min_steps = 6
-    halt_threshold = 0.99
+    min_steps = 3
+    patience = 2
 
     for i in range(0, x.size(0), batch_size):
         bx = x[i : i + batch_size]
@@ -34,8 +34,8 @@ def predict_batch(
             grid_h=grid_h,
             grid_w=grid_w,
             max_steps=max_steps,
-            halt_threshold=halt_threshold,
             min_steps=min_steps,
+            patience=patience,
         )
         preds_all.append(preds)
         exit_all.append(exits)
@@ -44,8 +44,8 @@ def predict_batch(
     exits_cat = torch.cat(exit_all, dim=0)
     meta = {
         "mean_exit_steps": round(exits_cat.float().mean().item(), 2),
-        "max_steps": max_steps,
+        "patience": patience,
         "min_steps": min_steps,
-        "halt_threshold": halt_threshold,
+        "max_steps": max_steps,
     }
     return preds_cat, meta
