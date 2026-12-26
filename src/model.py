@@ -13,6 +13,7 @@ STITCH LOOP OPTIMIZATION SURFACE:
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -271,29 +272,44 @@ class TinyRecursiveModel(nn.Module):
         x: torch.Tensor,
         targets: torch.Tensor,
         n_sup_steps: int | None = None,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Deep supervision loss across outer refinement steps."""
         x_emb = self.token_emb(x) + self._pos_emb()
-        h = self.init_state(x.size(0), x.device)
+        batch_size = x.size(0)
+        h = self.init_state(batch_size, x.device)
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
 
         total_loss = torch.zeros((), device=x.device)
-        last_logits = None
+        per_sample_ce_sum = torch.zeros(batch_size, device=x.device, dtype=torch.float32)
+        last_exact_ok: torch.Tensor | None = None
         for _ in range(steps):
             h, logits, halt_logit = self.forward_step(x_emb, h)
-            ce_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+            ce_per_token = F.cross_entropy(
+                logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+                reduction="none",
+            ).view(batch_size, -1)
+            ce_per_sample = ce_per_token.mean(dim=1)
+            ce_loss = ce_per_sample.mean()
 
             with torch.no_grad():
                 exact_ok = (logits.argmax(dim=-1) == targets).all(dim=1).float()
+                per_sample_ce_sum.add_(ce_per_sample.detach())
             halt_loss = F.binary_cross_entropy_with_logits(halt_logit, exact_ok)
 
             total_loss = total_loss + ce_loss + 0.1 * halt_loss
-            last_logits = logits
+            last_exact_ok = exact_ok
 
-        assert last_logits is not None
+        assert last_exact_ok is not None
         with torch.no_grad():
-            exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
-        return total_loss / steps, {"train_exact_batch": exact_acc}
+            exact_acc = last_exact_ok.mean().item()
+            per_sample_loss = (per_sample_ce_sum / steps).detach()
+            exact_mask = last_exact_ok.bool().detach()
+        return total_loss / steps, {
+            "train_exact_batch": exact_acc,
+            "per_sample_loss": per_sample_loss,
+            "exact_ok": exact_mask,
+        }
 
     @torch.no_grad()
     def predict(
