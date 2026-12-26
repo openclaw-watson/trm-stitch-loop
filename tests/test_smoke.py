@@ -54,3 +54,41 @@ def test_model_forward_loss_and_predict_smoke() -> None:
         preds, exits = model.predict(x, max_steps=3, halt_threshold=0.9)
         assert preds.shape == x.shape
         assert exits.shape == (4,)
+
+
+def test_single_shared_mixer_block_params_and_depth_sharing() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import MLPMixer1D, MixerBlock, TinyRecursiveModel
+
+    expected_params = {
+        "sudoku6": 87_348,
+        "maze": 125_309,
+        "arc_mini": 88_119,
+    }
+    for name, spec in TASK_SPECS.items():
+        model = TinyRecursiveModel(vocab_size=spec.vocab_size, seq_len=spec.seq_len)
+        assert model.depth == 1
+        assert model.net.step_norms is None
+        mixer_blocks = [m for m in model.net.modules() if isinstance(m, MixerBlock)]
+        assert len(mixer_blocks) == 1
+        params = sum(p.numel() for p in model.parameters())
+        assert params == expected_params[name], f"{name}: got {params}, expected {expected_params[name]}"
+
+    # When depth > 1, a single MixerBlock is reused with lightweight per-step RMSNorms
+    net_d1 = MLPMixer1D(seq_len=36, dim=128, depth=1)
+    net_d3 = MLPMixer1D(seq_len=36, dim=128, depth=3)
+    assert len([m for m in net_d3.modules() if isinstance(m, MixerBlock)]) == 1
+    assert net_d3.step_norms is not None and len(net_d3.step_norms) == 2
+    params_d1 = sum(p.numel() for p in net_d1.parameters())
+    params_d3 = sum(p.numel() for p in net_d3.parameters())
+    assert params_d3 - params_d1 == 2 * 128
+
+    x = torch.randn(2, 36, 128, requires_grad=True)
+    out = net_d3(x)
+    assert out.shape == x.shape
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    with pytest.raises(ValueError, match="depth must be >= 1"):
+        MLPMixer1D(seq_len=36, dim=128, depth=0)
+

@@ -60,26 +60,36 @@ class MixerBlock(nn.Module):
 
 
 class MLPMixer1D(nn.Module):
-    def __init__(self, seq_len: int, dim: int, depth: int = 2) -> None:
+    def __init__(self, seq_len: int, dim: int, depth: int = 1) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([MixerBlock(seq_len=seq_len, dim=dim) for _ in range(depth)])
+        if depth < 1:
+            raise ValueError(f"depth must be >= 1, got {depth}")
+        self.depth = depth
+        self.block = MixerBlock(seq_len=seq_len, dim=dim)
+        self.step_norms = (
+            nn.ModuleList([RMSNorm(dim) for _ in range(depth - 1)])
+            if depth > 1
+            else None
+        )
         self.final_norm = RMSNorm(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        for block in self.blocks:
-            x = block(x)
+        x = self.block(x)
+        if self.step_norms is not None:
+            for norm in self.step_norms:
+                x = self.block(norm(x))
         return self.final_norm(x)
 
 
 class TinyRecursiveModel(nn.Module):
-    """Baseline 2-layer Tiny Recursive Model with nested (y, z) latent refinement."""
+    """Tiny Recursive Model with a shared MixerBlock and nested (y, z) latent refinement."""
 
     def __init__(
         self,
         vocab_size: int,
         seq_len: int,
         dim: int = 128,
-        depth: int = 2,
+        depth: int = 1,
         n_latent_steps: int = 4,
         n_sup_steps: int = 4,
     ) -> None:
@@ -87,6 +97,7 @@ class TinyRecursiveModel(nn.Module):
         self.vocab_size = vocab_size
         self.seq_len = seq_len
         self.dim = dim
+        self.depth = depth
         self.n_latent_steps = n_latent_steps
         self.n_sup_steps = n_sup_steps
 

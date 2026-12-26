@@ -40,7 +40,7 @@ def train_model_for_task(
         vocab_size=spec.vocab_size,
         seq_len=spec.seq_len,
         dim=128,
-        depth=2,
+        depth=1,
         n_latent_steps=4,
         n_sup_steps=4,
     ).to(device)
