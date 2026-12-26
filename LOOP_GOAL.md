@@ -1,46 +1,43 @@
-# Stitch Loop Custom Goal: Tiny Recursive Reasoning on CPU
+# Stitch Loop Custom Goal (Benchmark v2 — Paper-Grade Universal Recursive Reasoning)
 
-## Objective
-Maximize `composite_exact_match` (mean exact-match grid solve accuracy across `sudoku6`, `maze`, and `arc_mini`) on unseen held-out puzzles, trained strictly from scratch on CPU within the time budget.
+## Scientific Objective
+Discover **strictly domain-agnostic** recursive reasoning mechanisms that maximize `composite_exact_match` across four hard, diverse tasks — including **zero-shot out-of-distribution (OOD) grid-size extrapolation (`9x9 -> 15x15`)** — trained from scratch on CPU within 90s per task from a fixed 2,000-example dataset.
 
-## Target KPIs
-- **Primary KPI:** `composite_exact_match` (0.0 -> 1.0, higher is better; aim for >= 0.85)
-- **Secondary KPIs:**
-  - `sudoku6.exact_match` and `sudoku6.blank_cell_accuracy`
-  - `maze.exact_match` and `maze.path_f1`
-  - `arc_mini.exact_match`
-  - `mean_infer_ms_per_puzzle` (lower is better)
+Unlike Benchmark v1 (which reached 94.83% holdout on 6x6 Sudoku, 9x9 Maze, and 6x6 Mini-ARC, tagged `v1-94.83`), Benchmark v2 enforces **zero task-specific branching** so every winning PR represents a genuinely general algorithmic advance.
 
-## Hard Guardrails (PRs Failing Any Guardrail Will Be Rejected)
+## Tasks (All Opaque to `src/`)
+| Task | Train Grid | Eval Grid | Vocab | What It Tests |
+| :--- | :---: | :---: | :---: | :--- |
+| `sudoku9` | 9×9 (81) | 9×9 (81) | 10 | Real 9×9 Sudoku (38–46 blanks, unique solution) — hard global constraint satisfaction |
+| `maze15` | 15×15 (225) | 15×15 (225) | 5 | Long-horizon multi-hop shortest-path planning (path ≥ 16) |
+| `maze_ood` | **9×9 (81)** | **15×15 (225)** | 5 | **Zero-shot OOD size/depth extrapolation** — model must learn a true iterative algorithm |
+| `arc_comp` | 8×8 (64) | 8×8 (64) | 12 | 6 compositional 2-step 2D visual-spatial algorithms |
+
+## Hard Guardrails (CI-Enforced)
 1. **Immutable Evaluator:** NEVER modify any file under `eval/` or `.github/workflows/`.
-2. **Model Size Cap:** `param_count <= 2,000,000` per task.
-3. **Training Budget:** Must finish strictly within `train_budget_sec` (90s/task on CPU).
-4. **Inference Speed Cap:** `infer_ms_per_puzzle <= 50.0` ms on CPU.
-5. **Genuine Neural Generalization:** Do NOT hardcode symbolic puzzle solvers, BFS, backtracking, or hand-coded ARC rules in `src/model.py` or `src/infer.py`. All predictions must come from learned neural network parameters (data augmentation and test-time voting over learned neural predictions are allowed).
+2. **Strict Domain-Agnosticism (AST-checked):** NEVER import `eval.*`, NEVER reference task names (`sudoku`, `maze`, `arc`, `spec.name`, `box_shape`, `maze_loss_mode`), and NEVER branch on task identity or hardcode task-specific symmetries/rules in `src/`.
+3. **Resolution Invariance:** Models trained on `(H_train, W_train)` MUST run zero-shot on arbitrary `(H_eval, W_eval)` grids (`maze_ood`: 9×9 → 15×15).
+4. **Fixed Training Data:** `eval/benchmark.py` passes a fixed 2,000-example training set directly to `src/train.py`. Do not generate external puzzles or leak eval logic.
+5. **Resource Ceilings:** `param_count <= 2,000,000`, `train_wall_sec <= 90s/task`, `infer_ms_per_puzzle <= 80.0 ms` on CPU.
 
 ## Editable Files
-- `src/model.py` — Architecture, recursive state equations, halting head
-- `src/train.py` — Optimizer, LR schedule, EMA weights, loss weighting, batching
-- `src/data_gen.py` — Synthetic curriculum, data augmentation, hardness mixing
-- `src/infer.py` — Test-time refinement steps, adaptive halting, symmetry voting
+- `src/model.py` — Universal resolution-invariant architecture, recursive update law, halting head
+- `src/train.py` — Universal optimizer, LR schedule, loss formulation (e.g., class-frequency/entropy/focal/denoising), EMA
+- `src/data_gen.py` — Universal (non-task-specific) batch ordering / curriculum / noise injection
+- `src/infer.py` — Adaptive test-time compute depth scaling, convergence/stability halting, universal inference optimizations
 
-## Local Verification Command (Run Inside Cloud Sandbox Before Opening PR)
+## Local Verification Command
 ```bash
-# Fast sanity check (15s budget per task):
+python -m pytest -q
 python -m eval.benchmark --split dev --budget-sec 15
-
-# Full dev benchmark (90s budget per task):
 python -m eval.benchmark --split dev --output metrics/dev_latest.json
 ```
 
-## Research Ideas Backlog (Prioritized by Expected Impact)
-1. **STRM State Update (arXiv:2611.23677):** Replace TRM's dual nested `(y, z)` loops with a single recurrent state using exponential moving state updates with jittered rates for faster CPU convergence and stronger generalization.
-2. **2D Spatial Inductive Bias:** Upgrade `MLPMixer1D` to a 2D axial mixer (row-mixing + column-mixing + optional 2x3 box-mixing or lightweight 2D depthwise conv) while staying <2M params and fast on CPU.
-3. **EMA Weights & Grokking-Friendly Regularization:** Maintain Exponential Moving Average (EMA) weights for evaluation; tune AdamW weight decay, warmup, and label smoothing.
-4. **Symmetry & Permutation Augmentation (`src/data_gen.py` & `src/infer.py`):**
-   - For `sudoku6`: digit relabeling (6! permutations), band/stack swaps, transpose — plus test-time majority voting!
-   - For `maze`: 8x dihedral symmetries (rotations + flips).
-   - For `arc_mini`: color permutations for colors 1..4 (preserving rule indicator token 5..9 at `(0,0)`).
-5. **Curriculum Learning:** Start training on easier puzzles (fewer Sudoku blanks / shorter paths) and ramp difficulty over the 90s budget.
-6. **Input-Aware Conditioning & Loss Focusing:** Weight loss higher on blank cells (Sudoku) or non-trivial changed cells (Maze/ARC), and inject `x_emb` cleanly at every recursion step.
-7. **Test-Time Compute Scaling (`src/infer.py`):** Tune `max_steps` vs. `halt_threshold` to trade inference ms (budget 50ms/puzzle) for higher exact-match accuracy.
+## Paper-Worthy Research Backlog (All Strictly Domain-Agnostic!)
+1. **True Multi-Timescale STRM + Slow-Channel Readout (`arXiv:2611.23677`):** Instead of a single scalar `alpha` across all channels, assign log-spaced per-channel decay rates `alpha_c` (fast working-memory channels + slow readout channels), jittered during training, and read logits exclusively from the slow channels!
+2. **Resolution-Invariant Global Mixing (2D RoPE / Relative-Pos Axial Attention or Multi-Scale Dilated Convs):** Add relative-position 2D axial attention (or gated dilated 3×3 convs + row/col/global attention) that solves BOTH 9×9 global Sudoku constraints AND generalizes zero-shot from 9×9 → 15×15!
+3. **Contractive / Gated / Denoising-Recursion Updates (DRM + STRM):** Prevent state divergence when unrolling 20–48 steps on OOD 15×15 grids (e.g., norm-bounded updates, residual gating, or latent noise/denoising corruption during training so the network learns an attractive fixed point!).
+4. **Universal Loss Focusing (Zero Task Hardcoding):** Automatically weight cells using purely data-driven statistics (e.g., `targets != x` changed-cell weighting, inverse batch token frequency, or focal loss) without knowing which task or token ID means what.
+5. **Intrinsic Convergence / Energy Halting & Adaptive OOD Depth (`src/infer.py`):** Halt when consecutive discrete predictions stabilize with high confidence (or latent state delta `||h_t - h_{t-1}||` converges), allowing easy grids to exit fast while OOD 15×15 grids automatically think longer!
+6. **Grokking & Stability Dynamics:** Decoupled weight decay (`p.ndim >= 2`), warmup, and gradient/state regularization for higher generalization from only 2,000 training examples.
+7. **Ternary / 1.58-Bit Recursive Weights (`BitNet × STRM`, Optional Track):** Quantization-aware ternary linear weights for ultra-fast L1/L2 cache-resident CPU recursion.
