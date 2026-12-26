@@ -136,6 +136,7 @@ class TinyRecursiveModel(nn.Module):
         x: torch.Tensor,
         targets: torch.Tensor,
         n_sup_steps: int | None = None,
+        label_smoothing: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer refinement steps."""
         x_emb = self.token_emb(x) + self.pos_emb
@@ -146,7 +147,11 @@ class TinyRecursiveModel(nn.Module):
         last_logits = None
         for _ in range(steps):
             y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
-            ce_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+            ce_loss = F.cross_entropy(
+                logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+                label_smoothing=label_smoothing,
+            )
 
             with torch.no_grad():
                 exact_ok = (logits.argmax(dim=-1) == targets).all(dim=1).float()

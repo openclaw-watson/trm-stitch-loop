@@ -42,10 +42,18 @@ def train_model_for_task(
         n_sup_steps=4,
     ).to(device)
 
+    decay_params = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
+    no_decay_params = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
+    peak_lr = 3e-3
+    min_lr = 3e-4
+    warmup_frac = 0.1
+
     optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=3e-3,
-        weight_decay=0.05,
+        [
+            {"params": decay_params, "weight_decay": 0.1},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
+        lr=peak_lr,
         betas=(0.9, 0.95),
     )
 
@@ -55,6 +63,11 @@ def train_model_for_task(
     epochs = 0
     last_loss = float("nan")
     last_exact = 0.0
+    ema_decay = 0.0
+    ema_params = [p.detach().clone().to(dtype=torch.float32) for p in model.parameters()]
+
+    t_train_start = time.perf_counter()
+    train_span = max(1.0, deadline - t_train_start)
 
     model.train()
     while time.perf_counter() < deadline:
@@ -67,21 +80,35 @@ def train_model_for_task(
             bx = train_x[idx].to(device)
             by = train_y[idx].to(device)
 
-            # Simple cosine decay based on elapsed time ratio
-            progress = min(1.0, (time.perf_counter() - t_start) / max(1.0, train_budget_sec))
-            lr = 3e-4 + 0.5 * (3e-3 - 3e-4) * (1.0 + math.cos(math.pi * progress))
+            # Linear warmup over first 10% of training loop time, then cosine decay
+            progress = min(1.0, max(0.0, (time.perf_counter() - t_train_start) / train_span))
+            if progress < warmup_frac:
+                lr = min_lr + (peak_lr - min_lr) * (progress / warmup_frac)
+            else:
+                cosine_progress = (progress - warmup_frac) / (1.0 - warmup_frac)
+                lr = min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * cosine_progress))
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
             optimizer.zero_grad(set_to_none=True)
-            loss, batch_meta = model.compute_loss(bx, by)
+            loss, batch_meta = model.compute_loss(bx, by, label_smoothing=0.05)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
             steps += 1
+            ema_decay = min(0.985, (1 + steps) / (10 + steps))
+            with torch.no_grad():
+                for ema_p, p in zip(ema_params, model.parameters()):
+                    ema_p.mul_(ema_decay).add_(p.detach().to(dtype=torch.float32), alpha=1.0 - ema_decay)
+
             last_loss = float(loss.item())
             last_exact = float(batch_meta["train_exact_batch"])
+
+    if steps > 0:
+        with torch.no_grad():
+            for p, ema_p in zip(model.parameters(), ema_params):
+                p.copy_(ema_p.to(dtype=p.dtype, device=p.device))
 
     meta = {
         "steps": steps,
@@ -90,5 +117,6 @@ def train_model_for_task(
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
         "num_train_samples": n_samples,
+        "ema_decay": round(ema_decay, 4),
     }
     return model, meta
