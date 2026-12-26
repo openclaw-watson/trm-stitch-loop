@@ -42,6 +42,9 @@ def train_model_for_task(
         dim=128,
         depth=2,
         n_sup_steps=6,
+        grid_h=spec.grid_h,
+        grid_w=spec.grid_w,
+        box_shape=(2, 3) if spec.name == "sudoku6" else None,
         ema_alpha_min=0.3,
         ema_alpha_max=0.7,
         ema_alpha_eval=0.5,
@@ -54,7 +57,7 @@ def train_model_for_task(
         betas=(0.9, 0.95),
     )
 
-    batch_size = 64
+    batch_size = 32
     n_samples = train_x.size(0)
     steps = 0
     epochs = 0
