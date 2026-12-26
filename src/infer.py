@@ -27,25 +27,38 @@ def predict_batch(
     min_steps = 3
     patience = 2
 
+    early_halt_total = 0.0
+    halt_head_total = 0.0
+    conf_total = 0.0
+
     for i in range(0, x.size(0), batch_size):
         bx = x[i : i + batch_size]
-        preds, exits = model.predict(
+        preds, exits, stats = model.predict(
             bx,
             grid_h=grid_h,
             grid_w=grid_w,
             max_steps=max_steps,
             min_steps=min_steps,
             patience=patience,
+            return_stats=True,
         )
         preds_all.append(preds)
         exit_all.append(exits)
+        early_halt_total += stats["early_halt_count"]
+        halt_head_total += stats["halt_head_trigger_count"]
+        conf_total += stats["conf_trigger_count"]
 
-    preds_cat = torch.cat(preds_all, dim=0)
-    exits_cat = torch.cat(exit_all, dim=0)
+    n_total = max(1, x.size(0))
+    preds_cat = torch.cat(preds_all, dim=0) if preds_all else torch.empty_like(x)
+    exits_cat = torch.cat(exit_all, dim=0) if exit_all else torch.empty((0,), dtype=torch.long, device=x.device)
     meta = {
-        "mean_exit_steps": round(exits_cat.float().mean().item(), 2),
+        "mean_exit_steps": round(exits_cat.float().mean().item(), 2) if exits_cat.numel() > 0 else 0.0,
         "patience": patience,
+        "stability_patience": patience,
         "min_steps": min_steps,
         "max_steps": max_steps,
+        "early_halt_rate": round(early_halt_total / n_total, 4),
+        "halt_head_trigger_rate": round(halt_head_total / n_total, 4),
+        "conf_trigger_rate": round(conf_total / n_total, 4),
     }
     return preds_cat, meta
