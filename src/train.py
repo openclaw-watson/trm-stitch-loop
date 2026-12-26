@@ -41,8 +41,10 @@ def train_model_for_task(
         seq_len=spec.seq_len,
         dim=128,
         depth=2,
-        n_latent_steps=4,
-        n_sup_steps=4,
+        n_sup_steps=6,
+        ema_alpha_min=0.3,
+        ema_alpha_max=0.7,
+        ema_alpha_eval=0.5,
     ).to(device)
 
     optimizer = torch.optim.AdamW(
