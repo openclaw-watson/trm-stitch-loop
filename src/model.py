@@ -115,7 +115,7 @@ class TinyRecursiveModel(nn.Module):
         steps = self.n_latent_steps if n_latent_steps is None else n_latent_steps
         for _ in range(steps):
             z = self.net(x_emb + y + z)
-        y = self.net(y + z)
+        y = self.net(x_emb + y + z)
         return y, z
 
     def forward_step(
@@ -136,29 +136,43 @@ class TinyRecursiveModel(nn.Module):
         x: torch.Tensor,
         targets: torch.Tensor,
         n_sup_steps: int | None = None,
+        changed_cell_weight: float = 5.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer refinement steps."""
         x_emb = self.token_emb(x) + self.pos_emb
         y, z = self.init_states(x.size(0), x.device)
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
 
-        total_loss = torch.zeros((), device=x.device)
+        # Weight changed cells higher than unchanged cells; falls back to uniform when none change.
+        cell_weights = 1.0 + (changed_cell_weight - 1.0) * (targets != x).to(x_emb.dtype)
+        weight_denom = cell_weights.sum().clamp_min(1.0)
+
+        # Linearly increasing normalized weights across supervision steps (1..steps).
+        step_weights = torch.arange(1, steps + 1, device=x.device, dtype=x_emb.dtype)
+        step_weights = step_weights / step_weights.sum()
+
+        total_loss = torch.zeros((), device=x.device, dtype=x_emb.dtype)
         last_logits = None
-        for _ in range(steps):
+        for step_idx in range(steps):
             y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
-            ce_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+            per_cell_ce = F.cross_entropy(
+                logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+                reduction="none",
+            ).reshape_as(targets)
+            ce_loss = (per_cell_ce * cell_weights).sum() / weight_denom
 
             with torch.no_grad():
                 exact_ok = (logits.argmax(dim=-1) == targets).all(dim=1).float()
             halt_loss = F.binary_cross_entropy_with_logits(halt_logit, exact_ok)
 
-            total_loss = total_loss + ce_loss + 0.1 * halt_loss
+            total_loss = total_loss + step_weights[step_idx] * (ce_loss + 0.1 * halt_loss)
             last_logits = logits
 
         assert last_logits is not None
         with torch.no_grad():
             exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
-        return total_loss / steps, {"train_exact_batch": exact_acc}
+        return total_loss, {"train_exact_batch": exact_acc}
 
     @torch.no_grad()
     def predict(
