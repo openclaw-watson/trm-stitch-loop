@@ -30,6 +30,18 @@ All tasks use a unified 2D grid token representation and deterministic zero-down
 
 ---
 
+## Baseline Scorecard (`4380ea3` on GitHub Actions CPU)
+Measured automatically on `ubuntu-latest` CPU (90s train budget per task):
+
+| Split | Composite Exact Match | `sudoku6` | `maze` | `arc_mini` | Mean Infer (ms/puzzle) | Guardrails |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Dev** | **28.83%** | 57.50% | 0.00% | 29.00% | 6.57 ms | Pass |
+| **Holdout (Official)** | **28.92%** | 54.25% | 0.00% | 32.50% | 6.38 ms | Pass |
+
+See [`STITCH_PROMPTS.md`](STITCH_PROMPTS.md) for copy-paste Custom Loop prompts and [`LOOP_GOAL.md`](LOOP_GOAL.md) for the full research backlog.
+
+---
+
 ## Repository Layout
 ```text
 trm-stitch-loop/
