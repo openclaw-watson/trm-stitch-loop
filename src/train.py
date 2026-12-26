@@ -55,6 +55,27 @@ def train_model(
     epochs = 0
     last_loss = float("nan")
     last_exact = 0.0
+    last_fp_loss = 0.0
+    last_halt_loss = 0.0
+    seq_len = grid_h * grid_w
+
+    # Lightweight fresh ring buffer of detached end-of-horizon latent states.
+    # Small capacity keeps replayed states on-policy (1-2 optimizer steps old)
+    # and warmup ensures early training sees 100% fresh puzzles before stabilizing
+    # post-horizon steps 7..12 without unrolling long backward graphs.
+    replay_capacity = 64
+    replay_max_per_batch = 4
+    replay_warmup_progress = 0.45
+    fp_weight = 0.20
+    fp_unsolved_scale = 0.0
+    halt_weight = 0.5
+
+    replay_x = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
+    replay_y = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
+    replay_h = torch.empty((replay_capacity, grid_h, grid_w, model.dim), dtype=torch.float32, device=device)
+    replay_size = 0
+    replay_ptr = 0
+    replay_batches = 0
 
     model_params = list(model.parameters())
     ema_params = [p.detach().clone() for p in model_params]
@@ -77,11 +98,67 @@ def train_model(
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
+            cur_bsz = bx.size(0)
+            init_h: torch.Tensor | None = None
+            is_replay: torch.Tensor | None = None
+            n_rep = 0
+
+            if progress >= replay_warmup_progress and replay_size >= replay_max_per_batch and cur_bsz >= 8:
+                n_rep = min(replay_max_per_batch, cur_bsz // 4)
+                rep_idx = torch.randint(0, replay_size, (n_rep,), generator=batch_gen, device=device)
+                bx = bx.clone()
+                by = by.clone()
+                bx[:n_rep] = replay_x[rep_idx]
+                by[:n_rep] = replay_y[rep_idx]
+
+                init_h = model.init_state(cur_bsz, grid_h, grid_w, device).clone()
+                init_h[:n_rep] = replay_h[rep_idx]
+                is_replay = torch.zeros(cur_bsz, dtype=torch.bool, device=device)
+                is_replay[:n_rep] = True
+                replay_batches += 1
+
             optimizer.zero_grad(set_to_none=True)
-            loss, batch_meta = model.compute_loss(bx, by, grid_h=grid_h, grid_w=grid_w, progress=progress)
+            loss, batch_meta, final_h = model.compute_loss_and_state(
+                bx,
+                by,
+                grid_h=grid_h,
+                grid_w=grid_w,
+                init_h=init_h,
+                is_replay=is_replay,
+                fp_weight=fp_weight,
+                fp_unsolved_scale=fp_unsolved_scale,
+                halt_weight=halt_weight,
+                tail_start_step=3,
+                progress=progress,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model_params, 1.0)
             optimizer.step()
+
+            # Push fresh (non-replayed) end-of-horizon states into the ring buffer
+            # so replayed items train steps 7..12 without accumulating stale multi-hop drift.
+            fresh_x = bx[n_rep:]
+            fresh_y = by[n_rep:]
+            fresh_h = final_h[n_rep:].detach()
+            n_fresh = fresh_x.size(0)
+            if n_fresh > 0:
+                take = min(n_fresh, replay_capacity)
+                end_ptr = replay_ptr + take
+                if end_ptr <= replay_capacity:
+                    replay_x[replay_ptr:end_ptr] = fresh_x[:take]
+                    replay_y[replay_ptr:end_ptr] = fresh_y[:take]
+                    replay_h[replay_ptr:end_ptr] = fresh_h[:take]
+                else:
+                    first = replay_capacity - replay_ptr
+                    second = take - first
+                    replay_x[replay_ptr:] = fresh_x[:first]
+                    replay_y[replay_ptr:] = fresh_y[:first]
+                    replay_h[replay_ptr:] = fresh_h[:first]
+                    replay_x[:second] = fresh_x[first:take]
+                    replay_y[:second] = fresh_y[first:take]
+                    replay_h[:second] = fresh_h[first:take]
+                replay_ptr = (replay_ptr + take) % replay_capacity
+                replay_size = min(replay_capacity, replay_size + take)
 
             steps += 1
             ema_decay = min(0.995, (1.0 + steps) / (10.0 + steps))
@@ -90,6 +167,8 @@ def train_model(
 
             last_loss = float(loss.item())
             last_exact = float(batch_meta["train_exact_batch"])
+            last_fp_loss = float(batch_meta["train_fp_loss"])
+            last_halt_loss = float(batch_meta["train_halt_loss"])
 
     if steps > 0:
         with torch.no_grad():
@@ -102,6 +181,11 @@ def train_model(
         "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
+        "final_fp_loss": round(last_fp_loss, 5),
+        "final_halt_loss": round(last_halt_loss, 4),
+        "replay_batches": replay_batches,
+        "fp_weight": fp_weight,
+        "halt_weight": halt_weight,
         "num_train_samples": n_samples,
     }
     return model, meta
