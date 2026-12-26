@@ -54,3 +54,18 @@ def test_model_forward_loss_and_predict_smoke() -> None:
         preds, exits = model.predict(x, max_steps=3, halt_threshold=0.9)
         assert preds.shape == x.shape
         assert exits.shape == (4,)
+
+
+def test_model_default_width_and_shared_state_init() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import TinyRecursiveModel
+
+    for spec in TASK_SPECS.values():
+        model = TinyRecursiveModel(
+            vocab_size=spec.vocab_size,
+            seq_len=spec.seq_len,
+        )
+        assert model.dim == 96
+        assert model.h_init.shape == (1, 1, 96)
+        h0 = model.init_state(batch_size=3, device=torch.device("cpu"))
+        assert h0.shape == (3, spec.seq_len, 96)
