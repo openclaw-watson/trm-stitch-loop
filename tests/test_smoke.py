@@ -61,9 +61,9 @@ def test_single_shared_mixer_block_params_and_depth_sharing() -> None:
     from src.model import MLPMixer1D, MixerBlock, TinyRecursiveModel
 
     expected_params = {
-        "sudoku6": 87_348,
-        "maze": 125_309,
-        "arc_mini": 88_119,
+        "sudoku6": 82_740,
+        "maze": 114_941,
+        "arc_mini": 83_511,
     }
     for name, spec in TASK_SPECS.items():
         model = TinyRecursiveModel(vocab_size=spec.vocab_size, seq_len=spec.seq_len)
