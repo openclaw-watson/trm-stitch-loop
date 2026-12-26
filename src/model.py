@@ -248,10 +248,21 @@ class TinyRecursiveModel(nn.Module):
             dtype=x_emb.dtype,
         ).uniform_(self.ema_alpha_min, self.ema_alpha_max)
 
-    def strm_step(self, x_emb: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    def _strm_step_with_cand(
+        self,
+        x_emb: torch.Tensor,
+        h: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one STRM single-state EMA update and return (h_next, h_cand)."""
         alpha = self._sample_alpha(x_emb)
         h_cand = self.net(x_emb + h)
-        return (1.0 - alpha) * h + alpha * h_cand
+        h_next = (1.0 - alpha) * h + alpha * h_cand
+        return h_next, h_cand
+
+    def strm_step(self, x_emb: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        """Run one STRM single-state EMA update."""
+        h_next, _ = self._strm_step_with_cand(x_emb, h)
+        return h_next
 
     def forward_step(
         self,
@@ -264,6 +275,97 @@ class TinyRecursiveModel(nn.Module):
         halt_logit = self.halt_head(h.mean(dim=(1, 2))).squeeze(-1)  # [B]
         return h.detach(), logits, halt_logit
 
+    def compute_loss_and_state(
+        self,
+        x: torch.Tensor,
+        targets: torch.Tensor,
+        grid_h: int,
+        grid_w: int,
+        n_sup_steps: int | None = None,
+        init_h: torch.Tensor | None = None,
+        is_replay: torch.Tensor | None = None,
+        fp_weight: float = 0.0,
+        fp_unsolved_scale: float = 0.0,
+        halt_weight: float = 0.25,
+        tail_start_step: int = 4,
+    ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
+        """Deep supervision loss with fixed-point contraction and calibrated halt supervision.
+
+        Returns (loss, metrics_dict, final_detached_h).
+        """
+        B = x.size(0)
+        x_2d = x.view(B, grid_h, grid_w)
+        x_emb = self.token_emb(x_2d)
+        h = self.init_state(B, grid_h, grid_w, x.device) if init_h is None else init_h.detach()
+        steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
+
+        if is_replay is None:
+            replay_mask = torch.zeros(B, dtype=torch.bool, device=x.device)
+        else:
+            replay_mask = is_replay.to(device=x.device, dtype=torch.bool)
+
+        total_loss = torch.zeros((), device=x.device)
+        total_fp = torch.zeros((), device=x.device)
+        total_halt = torch.zeros((), device=x.device)
+        last_logits = None
+
+        for step_idx in range(1, steps + 1):
+            h_prev = h.detach()
+            h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev)
+            logits = self.out_head(h_next)  # [B, H, W, V]
+            flat_logits = logits.reshape(B, grid_h * grid_w, self.vocab_size)
+            # Detach h_next for halt_head so spatially uniform halt gradients
+            # do not interfere with 2D spatial reasoning representations in self.net.
+            halt_logit = self.halt_head(h_next.detach().mean(dim=(1, 2))).squeeze(-1)
+
+            ce_loss = F.cross_entropy(
+                flat_logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+            )
+
+            with torch.no_grad():
+                preds = flat_logits.argmax(dim=-1)
+                cell_ok = (preds == targets).float()
+                exact_ok = (preds == targets).all(dim=1).float()
+
+            # Calibrated halt supervision across both normal and replayed tail steps.
+            # Weight tail and replayed steps slightly higher while keeping proper BCE calibration.
+            halt_bce = F.binary_cross_entropy_with_logits(halt_logit, exact_ok, reduction="none")
+            is_tail = replay_mask | (step_idx >= tail_start_step)
+            halt_step_w = torch.where(is_tail, 1.5, 1.0)
+            halt_loss = (halt_bce * halt_step_w).sum() / halt_step_w.sum().clamp_min(1.0)
+
+            step_loss = ce_loss + halt_weight * halt_loss
+            total_halt = total_halt + halt_loss.detach()
+
+            # Fixed-point contraction regularization: penalize candidate update drift ||h_cand - h||^2
+            # on already-correct cells during tail/replayed steps (and on fully solved grids),
+            # anchoring solved regions into attracting fixed points while leaving incorrect cells
+            # free to continue propagating information.
+            if fp_weight > 0.0:
+                cell_drift = (h_cand - h_prev).pow(2).mean(dim=-1).reshape(B, grid_h * grid_w)
+                tail_mask = is_tail.float().unsqueeze(1)  # (B, 1)
+                fp_cell_w = torch.maximum(exact_ok.unsqueeze(1), cell_ok * tail_mask)
+                if fp_unsolved_scale > 0.0:
+                    fp_cell_w = torch.maximum(fp_cell_w, fp_unsolved_scale * replay_mask.float().unsqueeze(1))
+                fp_loss = (fp_cell_w * cell_drift).mean()
+                step_loss = step_loss + fp_weight * fp_loss
+                total_fp = total_fp + fp_loss.detach()
+
+            total_loss = total_loss + step_loss
+            h = h_next.detach()
+            last_logits = flat_logits
+
+        assert last_logits is not None
+        with torch.no_grad():
+            exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
+        meta = {
+            "train_exact_batch": exact_acc,
+            "train_fp_loss": float((total_fp / steps).item()),
+            "train_halt_loss": float((total_halt / steps).item()),
+        }
+        return total_loss / steps, meta, h
+
     def compute_loss(
         self,
         x: torch.Tensor,
@@ -273,31 +375,14 @@ class TinyRecursiveModel(nn.Module):
         n_sup_steps: int | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer STRM steps."""
-        B = x.size(0)
-        x_2d = x.view(B, grid_h, grid_w)
-        x_emb = self.token_emb(x_2d)
-        h = self.init_state(B, grid_h, grid_w, x.device)
-        steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
-
-        total_loss = torch.zeros((), device=x.device)
-        last_logits = None
-        for _ in range(steps):
-            h, logits, halt_logit = self.forward_step(x_emb, h)
-            flat_logits = logits.reshape(B, grid_h * grid_w, self.vocab_size)
-            ce_loss = F.cross_entropy(
-                flat_logits.reshape(-1, self.vocab_size),
-                targets.reshape(-1),
-            )
-            with torch.no_grad():
-                exact_ok = (flat_logits.argmax(dim=-1) == targets).all(dim=1).float()
-            halt_loss = F.binary_cross_entropy_with_logits(halt_logit, exact_ok)
-            total_loss = total_loss + ce_loss + 0.1 * halt_loss
-            last_logits = flat_logits
-
-        assert last_logits is not None
-        with torch.no_grad():
-            exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
-        return total_loss / steps, {"train_exact_batch": exact_acc}
+        loss, meta, _ = self.compute_loss_and_state(
+            x,
+            targets,
+            grid_h=grid_h,
+            grid_w=grid_w,
+            n_sup_steps=n_sup_steps,
+        )
+        return loss, meta
 
     @torch.no_grad()
     def predict(
@@ -306,35 +391,92 @@ class TinyRecursiveModel(nn.Module):
         grid_h: int,
         grid_w: int,
         max_steps: int = 12,
-        halt_threshold: float = 0.99,
+        halt_threshold: float = 0.85,
         min_steps: int = 6,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Resolution-invariant iterative refinement with early halting."""
+        stability_patience: int = 2,
+        conf_threshold: float = 0.95,
+        return_stats: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+        """Resolution-invariant iterative refinement with stability-gated halting and active-item compaction."""
         B = x.size(0)
+        device = x.device
+        final_preds = torch.zeros_like(x)
+        exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=device)
+
+        if B == 0:
+            if return_stats:
+                return final_preds, exit_steps, {
+                    "early_halt_count": 0.0,
+                    "halt_head_trigger_count": 0.0,
+                    "conf_trigger_count": 0.0,
+                }
+            return final_preds, exit_steps
+
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
-        h = self.init_state(B, grid_h, grid_w, x.device)
+        h = self.init_state(B, grid_h, grid_w, device)
+        active_idx = torch.arange(B, device=device)
+        prev_preds: torch.Tensor | None = None
+        stable_count = torch.zeros(B, dtype=torch.long, device=device)
 
-        final_preds = torch.zeros_like(x)
-        halted = torch.zeros(B, dtype=torch.bool, device=x.device)
-        exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=x.device)
-
+        early_halt_count = 0
+        halt_head_trigger_count = 0
+        conf_trigger_count = 0
         preds = final_preds
+
         for step in range(1, max_steps + 1):
             h, logits, halt_logit = self.forward_step(x_emb, h)
-            preds = logits.reshape(B, grid_h * grid_w, self.vocab_size).argmax(dim=-1)
-            halt_prob = torch.sigmoid(halt_logit)
+            flat_logits = logits.reshape(active_idx.size(0), grid_h * grid_w, self.vocab_size)
+            preds = flat_logits.argmax(dim=-1)
 
-            if step >= min_steps:
-                newly_halted = (~halted) & (halt_prob >= halt_threshold)
-                if newly_halted.any():
-                    final_preds[newly_halted] = preds[newly_halted]
-                    exit_steps[newly_halted] = step
-                    halted = halted | newly_halted
-                if halted.all():
-                    break
+            if prev_preds is not None:
+                same = (preds == prev_preds).all(dim=1)
+                stable_count = torch.where(same, stable_count + 1, torch.zeros_like(stable_count))
+            prev_preds = preds
 
-        if (~halted).any():
-            final_preds[~halted] = preds[~halted]
+            if step >= min_steps and step < max_steps:
+                if stability_patience > 0:
+                    is_stable = stable_count >= stability_patience
+                else:
+                    is_stable = torch.ones(active_idx.size(0), dtype=torch.bool, device=device)
 
+                if is_stable.any():
+                    halt_prob = torch.sigmoid(halt_logit)
+                    halt_gate = halt_prob >= halt_threshold
+
+                    # Compute min-cell confidence only when at least one active item is stable
+                    probs = F.softmax(flat_logits, dim=-1)
+                    min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
+                    conf_gate = min_cell_conf >= conf_threshold
+
+                    newly_halted = is_stable & (halt_gate | conf_gate)
+                    if newly_halted.any():
+                        halted_global = active_idx[newly_halted]
+                        final_preds[halted_global] = preds[newly_halted]
+                        exit_steps[halted_global] = step
+
+                        early_halt_count += int(newly_halted.sum().item())
+                        halt_head_trigger_count += int((newly_halted & halt_gate).sum().item())
+                        conf_trigger_count += int((newly_halted & conf_gate).sum().item())
+
+                        keep = ~newly_halted
+                        if not keep.any():
+                            active_idx = active_idx[keep]
+                            break
+                        active_idx = active_idx[keep]
+                        x_emb = x_emb[keep]
+                        h = h[keep]
+                        prev_preds = prev_preds[keep]
+                        stable_count = stable_count[keep]
+
+        if active_idx.numel() > 0:
+            final_preds[active_idx] = preds
+
+        if return_stats:
+            stats = {
+                "early_halt_count": float(early_halt_count),
+                "halt_head_trigger_count": float(halt_head_trigger_count),
+                "conf_trigger_count": float(conf_trigger_count),
+            }
+            return final_preds, exit_steps, stats
         return final_preds, exit_steps
