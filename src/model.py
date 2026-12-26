@@ -31,8 +31,10 @@ class RMSNorm(nn.Module):
 class SpatialConvBlock(nn.Module):
     """Resolution-invariant 2D spatial block: 3x3 depthwise conv + global row/col mean + channel MLP."""
 
-    def __init__(self, dim: int, channel_expansion: float = 2.0) -> None:
+    def __init__(self, dim: int, channel_expansion: float = 1.5) -> None:
         super().__init__()
+        if channel_expansion <= 0.0:
+            raise ValueError(f"Expected channel_expansion > 0, got {channel_expansion}")
         channel_hidden = max(32, int(dim * channel_expansion))
 
         self.norm_spatial = RMSNorm(dim)
@@ -66,9 +68,11 @@ class SpatialConvBlock(nn.Module):
 
 
 class ResolutionInvariantNet(nn.Module):
-    def __init__(self, dim: int, depth: int = 2) -> None:
+    def __init__(self, dim: int, depth: int = 2, channel_expansion: float = 1.5) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([SpatialConvBlock(dim=dim) for _ in range(depth)])
+        self.blocks = nn.ModuleList(
+            [SpatialConvBlock(dim=dim, channel_expansion=channel_expansion) for _ in range(depth)]
+        )
         self.final_norm = RMSNorm(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -83,18 +87,21 @@ class TinyRecursiveModel(nn.Module):
     def __init__(
         self,
         vocab_size: int,
-        dim: int = 128,
+        dim: int = 96,
         depth: int = 2,
         n_sup_steps: int = 6,
         ema_alpha_min: float = 0.3,
         ema_alpha_max: float = 0.7,
         ema_alpha_eval: float = 0.5,
+        channel_expansion: float = 1.5,
     ) -> None:
         super().__init__()
         if not (0.0 < ema_alpha_min <= ema_alpha_max <= 1.0):
             raise ValueError(f"Expected 0 < ema_alpha_min <= ema_alpha_max <= 1, got [{ema_alpha_min}, {ema_alpha_max}]")
         if not (0.0 < ema_alpha_eval <= 1.0):
             raise ValueError(f"Expected 0 < ema_alpha_eval <= 1, got {ema_alpha_eval}")
+        if channel_expansion <= 0.0:
+            raise ValueError(f"Expected channel_expansion > 0, got {channel_expansion}")
 
         self.vocab_size = vocab_size
         self.dim = dim
@@ -103,11 +110,12 @@ class TinyRecursiveModel(nn.Module):
         self.ema_alpha_min = ema_alpha_min
         self.ema_alpha_max = ema_alpha_max
         self.ema_alpha_eval = ema_alpha_eval
+        self.channel_expansion = channel_expansion
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.h_init = nn.Parameter(torch.randn(1, 1, 1, dim) * 0.02)
 
-        self.net = ResolutionInvariantNet(dim=dim, depth=depth)
+        self.net = ResolutionInvariantNet(dim=dim, depth=depth, channel_expansion=channel_expansion)
         self.out_head = nn.Linear(dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
 

@@ -34,17 +34,22 @@ def train_model(
 
     model = TinyRecursiveModel(
         vocab_size=vocab_size,
-        dim=128,
+        dim=96,
         depth=2,
         n_sup_steps=6,
         ema_alpha_min=0.3,
         ema_alpha_max=0.7,
         ema_alpha_eval=0.5,
+        channel_expansion=1.5,
     ).to(device)
+
+    peak_lr = 4e-3
+    min_lr = 3e-4
+    warmup_frac = 0.05
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=3e-3,
+        lr=peak_lr,
         weight_decay=0.05,
         betas=(0.9, 0.95),
     )
@@ -73,7 +78,11 @@ def train_model(
             bx, by = prepare_batch(bx, by, grid_h=grid_h, grid_w=grid_w, vocab_size=vocab_size, generator=batch_gen)
 
             progress = min(1.0, (time.perf_counter() - t_start) / max(1.0, train_budget_sec))
-            lr = 3e-4 + 0.5 * (3e-3 - 3e-4) * (1.0 + math.cos(math.pi * progress))
+            if progress < warmup_frac:
+                lr = min_lr + (peak_lr - min_lr) * (progress / warmup_frac)
+            else:
+                decay_progress = min(1.0, (progress - warmup_frac) / (1.0 - warmup_frac))
+                lr = min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * decay_progress))
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 

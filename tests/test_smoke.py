@@ -58,3 +58,55 @@ def test_model_ood_resolution_invariance_smoke() -> None:
     preds, exits = model.predict(x_ood, grid_h=15, grid_w=15, max_steps=4, min_steps=2)
     assert preds.shape == (3, 225)
     assert exits.shape == (3,)
+
+
+def test_compact_width_and_channel_expansion_wiring() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import ResolutionInvariantNet, SpatialConvBlock, TinyRecursiveModel
+
+    default_model = TinyRecursiveModel(vocab_size=12)
+    assert default_model.dim == 96
+    assert default_model.channel_expansion == 1.5
+    default_params = sum(p.numel() for p in default_model.parameters())
+    assert default_params <= MAX_PARAMS
+
+    for block in default_model.net.blocks:
+        assert isinstance(block, SpatialConvBlock)
+        assert block.channel_mlp[0].in_features == 96
+        assert block.channel_mlp[0].out_features == max(32, int(96 * 1.5))
+        assert block.channel_mlp[2].out_features == 96
+
+    for exp in (1.0, 1.5, 2.0):
+        net = ResolutionInvariantNet(dim=96, depth=2, channel_expansion=exp)
+        expected_hidden = max(32, int(96 * exp))
+        for block in net.blocks:
+            assert block.channel_mlp[0].out_features == expected_hidden
+
+        model = TinyRecursiveModel(vocab_size=5, dim=96, depth=2, channel_expansion=exp)
+        assert model.channel_expansion == exp
+        assert sum(p.numel() for p in model.parameters()) <= MAX_PARAMS
+        for block in model.net.blocks:
+            assert block.channel_mlp[0].out_features == expected_hidden
+
+        # Forward/backward on 9x9 and zero-shot forward/predict on 15x15
+        x_9 = torch.randint(0, 5, (2, 81))
+        y_9 = torch.randint(0, 5, (2, 81))
+        loss_9, _ = model.compute_loss(x_9, y_9, grid_h=9, grid_w=9, n_sup_steps=2)
+        assert torch.isfinite(loss_9)
+        loss_9.backward()
+
+        model.eval()
+        x_15 = torch.randint(0, 5, (2, 225))
+        y_15 = torch.randint(0, 5, (2, 225))
+        with torch.no_grad():
+            loss_15, _ = model.compute_loss(x_15, y_15, grid_h=15, grid_w=15, n_sup_steps=2)
+            preds_15, exits_15 = model.predict(x_15, grid_h=15, grid_w=15, max_steps=4, min_steps=2)
+        assert torch.isfinite(loss_15)
+        assert preds_15.shape == (2, 225)
+        assert exits_15.shape == (2,)
+
+    with pytest.raises(ValueError):
+        SpatialConvBlock(dim=96, channel_expansion=0.0)
+    with pytest.raises(ValueError):
+        TinyRecursiveModel(vocab_size=5, channel_expansion=-0.5)
+
