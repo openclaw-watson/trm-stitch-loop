@@ -40,6 +40,9 @@ def train_model_for_task(
         depth=2,
         n_latent_steps=4,
         n_sup_steps=4,
+        grid_h=spec.grid_h,
+        grid_w=spec.grid_w,
+        box_shape=(2, 3) if spec.name == "sudoku6" else None,
     ).to(device)
 
     optimizer = torch.optim.AdamW(
@@ -49,7 +52,7 @@ def train_model_for_task(
         betas=(0.9, 0.95),
     )
 
-    batch_size = 64
+    batch_size = 32
     n_samples = train_x.size(0)
     steps = 0
     epochs = 0

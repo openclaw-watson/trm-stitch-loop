@@ -12,6 +12,8 @@ STITCH LOOP OPTIMIZATION SURFACE:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -28,22 +30,45 @@ class RMSNorm(nn.Module):
         return x * norm * self.weight
 
 
-class MixerBlock(nn.Module):
-    """Single 1D MLP-Mixer block (token-mixing + channel-mixing)."""
+class AxialConvMixerBlock(nn.Module):
+    """2D spatial mixer block: grouped row/column/box mixing via bmm, 3x3 depthwise conv, and channel MLP."""
 
-    def __init__(self, seq_len: int, dim: int, token_expansion: float = 2.0, channel_expansion: float = 2.0) -> None:
+    def __init__(
+        self,
+        grid_h: int,
+        grid_w: int,
+        dim: int,
+        box_shape: tuple[int, int] | None = None,
+        groups: int = 8,
+        channel_expansion: float = 2.0,
+    ) -> None:
         super().__init__()
-        token_hidden = max(16, int(seq_len * token_expansion))
+        self.grid_h = grid_h
+        self.grid_w = grid_w
+        self.box_shape = box_shape
+        self.groups = math.gcd(dim, groups)
+
         channel_hidden = max(32, int(dim * channel_expansion))
 
-        self.norm1 = RMSNorm(dim)
-        self.token_mlp = nn.Sequential(
-            nn.Linear(seq_len, token_hidden),
-            nn.GELU(),
-            nn.Linear(token_hidden, seq_len),
-        )
+        self.norm_spatial = RMSNorm(dim)
+        # Per-group linear spatial mixing matrices executed via batched SGEMM (torch.bmm)
+        self.row_weight = nn.Parameter(torch.randn(self.groups, grid_w, grid_w) * 0.05)
+        self.col_weight = nn.Parameter(torch.randn(self.groups, grid_h, grid_h) * 0.05)
 
-        self.norm2 = RMSNorm(dim)
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+        nn.init.normal_(self.dwconv.weight, std=0.05)
+        if self.dwconv.bias is not None:
+            nn.init.zeros_(self.dwconv.bias)
+
+        if box_shape is not None:
+            box_size = box_shape[0] * box_shape[1]
+            self.box_weight: nn.Parameter | None = nn.Parameter(
+                torch.randn(self.groups, box_size, box_size) * 0.05
+            )
+        else:
+            self.box_weight = None
+
+        self.norm_channel = RMSNorm(dim)
         self.channel_mlp = nn.Sequential(
             nn.Linear(dim, channel_hidden),
             nn.GELU(),
@@ -51,28 +76,85 @@ class MixerBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Token mixing: [B, L, D] -> [B, D, L] -> MLP -> [B, L, D]
-        h = self.norm1(x).transpose(1, 2)
-        x = x + self.token_mlp(h).transpose(1, 2)
+        # x: [B, H, W, D]
+        B, H, W, D = x.shape
+        G = self.groups
+        C = D // G
+
+        # Convert once to [B, D, H, W] for depthwise conv and [G, B, C, H, W] for grouped axial bmm
+        h = self.norm_spatial(x).permute(0, 3, 1, 2).contiguous()
+        hg = h.view(B, G, C, H, W).transpose(0, 1).contiguous()  # [G, B, C, H, W]
+
+        # Row mixing across W via G batched SGEMMs
+        h_row = torch.bmm(hg.view(G, B * C * H, W), self.row_weight).view(G, B, C, H, W)
+
+        # Column mixing across H via G batched SGEMMs
+        h_col = (
+            torch.bmm(hg.transpose(-2, -1).reshape(G, B * C * W, H), self.col_weight)
+            .view(G, B, C, W, H)
+            .transpose(-2, -1)
+        )
+
+        spatial_g = h_row + h_col
+
+        # Optional 2D box mixing (e.g., 2x3 boxes for 6x6 Sudoku) via G batched SGEMMs
+        if self.box_weight is not None and self.box_shape is not None:
+            box_h, box_w = self.box_shape
+            box_size = box_h * box_w
+            n_br = H // box_h
+            n_bc = W // box_w
+            h_box = (
+                hg.view(G, B, C, n_br, box_h, n_bc, box_w)
+                .permute(0, 1, 2, 3, 5, 4, 6)
+                .reshape(G, B * C * n_br * n_bc, box_size)
+            )
+            h_box = (
+                torch.bmm(h_box, self.box_weight)
+                .view(G, B, C, n_br, n_bc, box_h, box_w)
+                .permute(0, 1, 2, 3, 5, 4, 6)
+                .reshape(G, B, C, H, W)
+            )
+            spatial_g = spatial_g + h_box
+
+        # Combine grouped axial/box mixing with 3x3 depthwise 2D convolution
+        spatial = spatial_g.transpose(0, 1).reshape(B, D, H, W) + self.dwconv(h)
+        x = x + spatial.permute(0, 2, 3, 1)
+
         # Channel mixing
-        x = x + self.channel_mlp(self.norm2(x))
+        x = x + self.channel_mlp(self.norm_channel(x))
         return x
 
 
-class MLPMixer1D(nn.Module):
-    def __init__(self, seq_len: int, dim: int, depth: int = 2) -> None:
+class AxialConvMixer2D(nn.Module):
+    def __init__(
+        self,
+        grid_h: int,
+        grid_w: int,
+        dim: int,
+        depth: int = 2,
+        box_shape: tuple[int, int] | None = None,
+    ) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([MixerBlock(seq_len=seq_len, dim=dim) for _ in range(depth)])
+        self.grid_h = grid_h
+        self.grid_w = grid_w
+        self.blocks = nn.ModuleList(
+            [
+                AxialConvMixerBlock(grid_h=grid_h, grid_w=grid_w, dim=dim, box_shape=box_shape)
+                for _ in range(depth)
+            ]
+        )
         self.final_norm = RMSNorm(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, L, D = x.shape
+        h = x.reshape(B, self.grid_h, self.grid_w, D)
         for block in self.blocks:
-            x = block(x)
-        return self.final_norm(x)
+            h = block(h)
+        return self.final_norm(h).reshape(B, L, D)
 
 
 class TinyRecursiveModel(nn.Module):
-    """Baseline 2-layer Tiny Recursive Model with nested (y, z) latent refinement."""
+    """2-layer Tiny Recursive Model with 2D axial/conv spatial mixing and nested (y, z) latent refinement."""
 
     def __init__(
         self,
@@ -82,23 +164,62 @@ class TinyRecursiveModel(nn.Module):
         depth: int = 2,
         n_latent_steps: int = 4,
         n_sup_steps: int = 4,
+        grid_h: int | None = None,
+        grid_w: int | None = None,
+        box_shape: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
+        if grid_h is None or grid_w is None:
+            side = math.isqrt(seq_len)
+            grid_h = side
+            grid_w = side
+        if grid_h * grid_w != seq_len:
+            raise ValueError(f"grid_h ({grid_h}) * grid_w ({grid_w}) must equal seq_len ({seq_len})")
+
+        if box_shape is not None:
+            box_h, box_w = box_shape
+            if box_h <= 0 or box_w <= 0 or grid_h % box_h != 0 or grid_w % box_w != 0:
+                raise ValueError(f"box_shape {box_shape} must evenly divide grid ({grid_h}, {grid_w})")
+
         self.vocab_size = vocab_size
         self.seq_len = seq_len
+        self.grid_h = grid_h
+        self.grid_w = grid_w
+        self.box_shape = box_shape
         self.dim = dim
         self.n_latent_steps = n_latent_steps
         self.n_sup_steps = n_sup_steps
 
         self.token_emb = nn.Embedding(vocab_size, dim)
-        self.pos_emb = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
+        self.row_emb = nn.Parameter(torch.randn(1, grid_h, 1, dim) * 0.02)
+        self.col_emb = nn.Parameter(torch.randn(1, 1, grid_w, dim) * 0.02)
+        if box_shape is not None:
+            box_h, box_w = box_shape
+            self.box_emb: nn.Parameter | None = nn.Parameter(
+                torch.randn(1, grid_h // box_h, grid_w // box_w, dim) * 0.02
+            )
+        else:
+            self.box_emb = None
 
         self.y_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
         self.z_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
 
-        self.net = MLPMixer1D(seq_len=seq_len, dim=dim, depth=depth)
+        self.net = AxialConvMixer2D(
+            grid_h=grid_h,
+            grid_w=grid_w,
+            dim=dim,
+            depth=depth,
+            box_shape=box_shape,
+        )
         self.out_head = nn.Linear(dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
+
+    def _pos_emb(self) -> torch.Tensor:
+        pos = self.row_emb + self.col_emb
+        if self.box_emb is not None and self.box_shape is not None:
+            box_h, box_w = self.box_shape
+            pos = pos + self.box_emb.repeat_interleave(box_h, dim=1).repeat_interleave(box_w, dim=2)
+        return pos.reshape(1, self.seq_len, self.dim)
 
     def init_states(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         y = self.y_init.expand(batch_size, -1, -1).to(device)
@@ -138,7 +259,7 @@ class TinyRecursiveModel(nn.Module):
         n_sup_steps: int | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer refinement steps."""
-        x_emb = self.token_emb(x) + self.pos_emb
+        x_emb = self.token_emb(x) + self._pos_emb()
         y, z = self.init_states(x.size(0), x.device)
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
 
@@ -168,7 +289,7 @@ class TinyRecursiveModel(nn.Module):
         halt_threshold: float = 0.85,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Iterative test-time refinement with early halting."""
-        x_emb = self.token_emb(x) + self.pos_emb
+        x_emb = self.token_emb(x) + self._pos_emb()
         B = x.size(0)
         y, z = self.init_states(B, x.device)
 
