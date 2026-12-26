@@ -58,3 +58,56 @@ def test_model_ood_resolution_invariance_smoke() -> None:
     preds, exits = model.predict(x_ood, grid_h=15, grid_w=15, max_steps=4, min_steps=2)
     assert preds.shape == (3, 225)
     assert exits.shape == (3,)
+
+
+def test_rope_axial_attention_multi_shape_and_gradients() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import AxialRoPESelfAttention2D, TinyRecursiveModel
+
+    torch.manual_seed(0)
+    model = TinyRecursiveModel(vocab_size=12, dim=128, depth=2, n_sup_steps=2)
+    axial_modules = [m for m in model.modules() if isinstance(m, AxialRoPESelfAttention2D)]
+    assert len(axial_modules) >= 1
+
+    # Verify dynamic 2D RoPE works across multiple square and rectangular shapes
+    # with finite losses and finite gradients during training.
+    for grid_h, grid_w in [(8, 8), (9, 9), (15, 15), (7, 13)]:
+        model.train()
+        model.zero_grad(set_to_none=True)
+        seq_len = grid_h * grid_w
+        x = torch.randint(0, 12, (2, seq_len))
+        y = torch.randint(0, 12, (2, seq_len))
+        loss, _ = model.compute_loss(x, y, grid_h=grid_h, grid_w=grid_w, n_sup_steps=2)
+        assert torch.isfinite(loss), f"Non-finite loss on {grid_h}x{grid_w}"
+        loss.backward()
+
+        for mod in axial_modules:
+            for name, param in mod.named_parameters():
+                assert param.grad is not None, f"Missing grad for {name} on {grid_h}x{grid_w}"
+                assert torch.isfinite(param.grad).all(), f"Non-finite grad for {name} on {grid_h}x{grid_w}"
+                assert param.grad.abs().sum().item() > 0.0, f"Zero grad for {name} on {grid_h}x{grid_w}"
+
+        model.eval()
+        preds, exits = model.predict(x, grid_h=grid_h, grid_w=grid_w, max_steps=3, min_steps=2)
+        assert preds.shape == (2, seq_len)
+        assert exits.shape == (2,)
+
+
+def test_rope_axial_attention_is_position_sensitive() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import AxialRoPESelfAttention2D
+
+    torch.manual_seed(7)
+    attn = AxialRoPESelfAttention2D(dim=64, attn_dim=32, num_heads=4)
+    h = torch.randn(1, 5, 7, 64)
+    # Permute two columns in the middle of a row; unlike uniform mean pooling,
+    # 2D RoPE axial attention must respond to the relative position change.
+    h_perm = h.clone()
+    h_perm[:, :, [1, 4], :] = h[:, :, [4, 1], :]
+
+    out = attn(h)
+    out_perm = attn(h_perm)
+    assert out.shape == h.shape
+    # Check an unswapped cell (e.g., col 0): its relative offsets to cols 1 and 4 changed
+    assert not torch.allclose(out[:, :, 0, :], out_perm[:, :, 0, :], atol=1e-5)
+
