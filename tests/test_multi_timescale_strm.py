@@ -192,3 +192,80 @@ def test_zero_shot_9x9_to_15x15_rollout_stability() -> None:
     assert preds.shape == (2, 225)
     assert exits.shape == (2,)
     assert torch.all((exits >= 3) & (exits <= 24))
+
+
+def test_multi_timescale_fixed_point_replay_integration() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import TinyRecursiveModel
+
+    torch.manual_seed(11)
+    model = TinyRecursiveModel(
+        vocab_size=6,
+        dim=32,
+        depth=1,
+        n_sup_steps=4,
+        ema_alpha_min=0.05,
+        ema_alpha_max=0.85,
+        alpha_jitter_std=0.35,
+    )
+    model.train()
+
+    bsz, gh, gw = 4, 5, 5
+    x = torch.randint(0, 6, (bsz, gh * gw))
+    y = torch.randint(0, 6, (bsz, gh * gw))
+
+    # First pass produces detached end-of-horizon latent states for replay
+    loss1, meta1, final_h = model.compute_loss_and_state(
+        x,
+        y,
+        grid_h=gh,
+        grid_w=gw,
+        fp_weight=0.20,
+        halt_weight=0.5,
+        tail_start_step=3,
+    )
+    assert torch.isfinite(loss1)
+    assert not final_h.requires_grad
+    assert final_h.shape == (bsz, gh, gw, 32)
+    assert "train_fp_loss" in meta1 and "train_halt_loss" in meta1
+
+    # Second pass replays half the batch from detached latent states
+    is_replay = torch.tensor([True, True, False, False])
+    init_h = model.init_state(bsz, gh, gw, x.device).clone()
+    init_h[:2] = final_h[:2]
+
+    model.zero_grad(set_to_none=True)
+    loss2, meta2, final_h2 = model.compute_loss_and_state(
+        x,
+        y,
+        grid_h=gh,
+        grid_w=gw,
+        init_h=init_h,
+        is_replay=is_replay,
+        fp_weight=0.20,
+        halt_weight=0.5,
+        tail_start_step=3,
+    )
+    assert torch.isfinite(loss2)
+    assert not final_h2.requires_grad
+    assert meta2["train_fp_loss"] >= 0.0
+    loss2.backward()
+    assert model.log_alpha_c.grad is not None and torch.isfinite(model.log_alpha_c.grad).all()
+    assert model.out_head.weight.grad is not None and torch.isfinite(model.out_head.weight.grad).all()
+
+    # Verify predict return_stats contract in eval mode
+    model.eval()
+    preds, exits, stats = model.predict(
+        x,
+        grid_h=gh,
+        grid_w=gw,
+        max_steps=8,
+        min_steps=3,
+        patience=2,
+        return_stats=True,
+    )
+    assert preds.shape == (bsz, gh * gw)
+    assert exits.shape == (bsz,)
+    for key in ("early_halt_count", "halt_head_trigger_count", "conf_trigger_count"):
+        assert key in stats
+
