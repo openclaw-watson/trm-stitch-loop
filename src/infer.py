@@ -1,9 +1,6 @@
-"""CPU inference wrapper (EDITABLE BY STITCH LOOP).
+"""Resolution-invariant CPU inference wrapper for Benchmark v2 (EDITABLE BY STITCH LOOP).
 
-Stitch Loop can optimize test-time compute here:
-- Tune max_steps & halt_threshold
-- Add test-time symmetry/augmentation majority voting (huge boost on grids!)
-- Batch sizing for optimal CPU cache locality
+Supports zero-shot evaluation on arbitrary (grid_h, grid_w), including larger OOD grids.
 """
 
 from __future__ import annotations
@@ -11,7 +8,6 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from eval.tasks import TaskSpec
 from src.model import TinyRecursiveModel
 
 
@@ -19,13 +15,15 @@ from src.model import TinyRecursiveModel
 def predict_batch(
     model: TinyRecursiveModel,
     x: torch.Tensor,
-    spec: TaskSpec,
+    grid_h: int,
+    grid_w: int,
     batch_size: int = 64,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
-    max_steps = 8
+    # Scale max_steps mildly with grid perimeter for OOD size extrapolation
+    max_steps = max(12, min(24, grid_h + grid_w))
     min_steps = 6
     halt_threshold = 0.99
 
@@ -33,6 +31,8 @@ def predict_batch(
         bx = x[i : i + batch_size]
         preds, exits = model.predict(
             bx,
+            grid_h=grid_h,
+            grid_w=grid_w,
             max_steps=max_steps,
             halt_threshold=halt_threshold,
             min_steps=min_steps,
