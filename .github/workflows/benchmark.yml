@@ -53,7 +53,7 @@ jobs:
           pip install numpy pytest
 
       - name: Run Smoke Tests
-        run: pytest -q
+        run: python -m pytest -q
 
       - name: Run Dev & Secret-Seeded Holdout Benchmark
         env:
