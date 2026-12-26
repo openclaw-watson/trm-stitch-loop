@@ -15,7 +15,7 @@ from eval.tasks import TaskSpec
 from src.model import TinyRecursiveModel
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def predict_batch(
     model: TinyRecursiveModel,
     x: torch.Tensor,

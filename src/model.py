@@ -16,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_HAS_FUSED_RMS_NORM = hasattr(F, "rms_norm")
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
@@ -24,6 +26,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _HAS_FUSED_RMS_NORM:
+            return F.rms_norm(x, self.weight.shape, self.weight, self.eps)
         norm = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         return x * norm * self.weight
 
@@ -52,8 +56,8 @@ class MixerBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Token mixing: [B, L, D] -> [B, D, L] -> MLP -> [B, L, D]
-        h = self.norm1(x).transpose(1, 2)
-        x = x + self.token_mlp(h).transpose(1, 2)
+        h = self.norm1(x).transpose(1, 2).contiguous()
+        x = x + self.token_mlp(h).transpose(1, 2).contiguous()
         # Channel mixing
         x = x + self.channel_mlp(self.norm2(x))
         return x
@@ -113,8 +117,9 @@ class TinyRecursiveModel(nn.Module):
         n_latent_steps: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         steps = self.n_latent_steps if n_latent_steps is None else n_latent_steps
+        x_plus_y = x_emb + y
         for _ in range(steps):
-            z = self.net(x_emb + y + z)
+            z = self.net(x_plus_y + z)
         y = self.net(y + z)
         return y, z
 
