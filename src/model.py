@@ -161,6 +161,49 @@ class TinyRecursiveModel(nn.Module):
         return total_loss / steps, {"train_exact_batch": exact_acc}
 
     @torch.no_grad()
+    def predict_logits(
+        self,
+        x: torch.Tensor,
+        max_steps: int = 8,
+        halt_threshold: float = 0.85,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Iterative test-time refinement returning per-token logits and exit steps."""
+        x_emb = self.token_emb(x) + self.pos_emb
+        B, L = x.shape
+        y, z = self.init_states(B, x.device)
+
+        exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=x.device)
+        if halt_threshold > 1.0:
+            logits = torch.empty((B, L, self.vocab_size), dtype=x_emb.dtype, device=x.device)
+            for _ in range(max_steps):
+                y, z, logits, _ = self.forward_step(x_emb, y, z)
+            return logits, exit_steps
+
+        final_logits = torch.empty((B, L, self.vocab_size), dtype=x_emb.dtype, device=x.device)
+        halted = torch.zeros(B, dtype=torch.bool, device=x.device)
+
+        last_logits: torch.Tensor | None = None
+        for step in range(1, max_steps + 1):
+            y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
+            last_logits = logits
+            halt_prob = torch.sigmoid(halt_logit)
+
+            newly_halted = (~halted) & (halt_prob >= halt_threshold)
+            if newly_halted.any():
+                final_logits[newly_halted] = logits[newly_halted]
+                exit_steps[newly_halted] = step
+                halted = halted | newly_halted
+
+            if halted.all():
+                break
+
+        assert last_logits is not None
+        if (~halted).any():
+            final_logits[~halted] = last_logits[~halted]
+
+        return final_logits, exit_steps
+
+    @torch.no_grad()
     def predict(
         self,
         x: torch.Tensor,
@@ -168,29 +211,9 @@ class TinyRecursiveModel(nn.Module):
         halt_threshold: float = 0.85,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Iterative test-time refinement with early halting."""
-        x_emb = self.token_emb(x) + self.pos_emb
-        B = x.size(0)
-        y, z = self.init_states(B, x.device)
-
-        final_preds = torch.zeros_like(x)
-        halted = torch.zeros(B, dtype=torch.bool, device=x.device)
-        exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=x.device)
-
-        for step in range(1, max_steps + 1):
-            y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
-            preds = logits.argmax(dim=-1)
-            halt_prob = torch.sigmoid(halt_logit)
-
-            newly_halted = (~halted) & (halt_prob >= halt_threshold)
-            if newly_halted.any():
-                final_preds[newly_halted] = preds[newly_halted]
-                exit_steps[newly_halted] = step
-                halted = halted | newly_halted
-
-            if halted.all():
-                break
-
-        if (~halted).any():
-            final_preds[~halted] = preds[~halted]
-
-        return final_preds, exit_steps
+        final_logits, exit_steps = self.predict_logits(
+            x,
+            max_steps=max_steps,
+            halt_threshold=halt_threshold,
+        )
+        return final_logits.argmax(dim=-1), exit_steps
