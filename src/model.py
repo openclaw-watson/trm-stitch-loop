@@ -303,31 +303,40 @@ class TinyRecursiveModel(nn.Module):
         halt_threshold: float = 0.85,
         min_steps: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Iterative test-time refinement with early halting."""
-        x_emb = self.token_emb(x) + self._pos_emb()
+        """Iterative test-time refinement with early halting and active-batch compaction."""
         B = x.size(0)
-        h = self.init_state(B, x.device)
-
         final_preds = torch.zeros_like(x)
-        halted = torch.zeros(B, dtype=torch.bool, device=x.device)
         exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=x.device)
+        if B == 0 or max_steps <= 0:
+            return final_preds, exit_steps
+
+        x_emb = self.token_emb(x) + self._pos_emb()
+        h = self.init_state(B, x.device)
+        active_idx = torch.arange(B, device=x.device)
 
         for step in range(1, max_steps + 1):
-            h, logits, halt_logit = self.forward_step(x_emb, h)
-            preds = logits.argmax(dim=-1)
+            h = self.strm_step(x_emb, h)
+
+            if step < min_steps or step == max_steps:
+                continue
+
+            halt_logit = self.halt_head(h.mean(dim=1)).squeeze(-1)
             halt_prob = torch.sigmoid(halt_logit)
+            newly_halted = halt_prob >= halt_threshold
 
-            if step >= min_steps:
-                newly_halted = (~halted) & (halt_prob >= halt_threshold)
-                if newly_halted.any():
-                    final_preds[newly_halted] = preds[newly_halted]
-                    exit_steps[newly_halted] = step
-                    halted = halted | newly_halted
+            if newly_halted.any():
+                halted_orig_idx = active_idx[newly_halted]
+                final_preds[halted_orig_idx] = self.out_head(h[newly_halted]).argmax(dim=-1)
+                exit_steps[halted_orig_idx] = step
 
-                if halted.all():
+                keep = ~newly_halted
+                active_idx = active_idx[keep]
+                if active_idx.numel() == 0:
                     break
+                x_emb = x_emb[keep]
+                h = h[keep]
 
-        if (~halted).any():
-            final_preds[~halted] = preds[~halted]
+        if active_idx.numel() > 0:
+            final_preds[active_idx] = self.out_head(h).argmax(dim=-1)
 
         return final_preds, exit_steps
