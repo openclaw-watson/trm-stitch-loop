@@ -191,7 +191,7 @@ class TinyRecursiveModel(nn.Module):
         self,
         vocab_size: int,
         seq_len: int,
-        dim: int = 128,
+        dim: int = 96,
         depth: int = 2,
         n_latent_steps: int = 1,
         n_sup_steps: int = 4,
@@ -246,7 +246,7 @@ class TinyRecursiveModel(nn.Module):
         else:
             self.box_emb = None
 
-        self.h_init = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
+        self.h_init = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
 
         self.net = AxialConvMixer2D(
             grid_h=grid_h,
@@ -266,7 +266,7 @@ class TinyRecursiveModel(nn.Module):
         return pos.reshape(1, self.seq_len, self.dim)
 
     def init_state(self, batch_size: int, device: torch.device) -> torch.Tensor:
-        return self.h_init.expand(batch_size, -1, -1).to(device)
+        return self.h_init.expand(batch_size, self.seq_len, -1).to(device)
 
     def _sample_alpha(self, x_emb: torch.Tensor) -> torch.Tensor | float:
         if not self.training:

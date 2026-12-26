@@ -39,7 +39,7 @@ def train_model_for_task(
     model = TinyRecursiveModel(
         vocab_size=spec.vocab_size,
         seq_len=spec.seq_len,
-        dim=128,
+        dim=96,
         depth=2,
         n_sup_steps=6,
         grid_h=spec.grid_h,
