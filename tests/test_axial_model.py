@@ -16,9 +16,9 @@ def _count_params(module: torch.nn.Module) -> int:
 
 def test_task_param_counts_and_axial_token_mixing() -> None:
     expected_total = {
-        "maze": 145_922,
-        "sudoku6": 140_128,
-        "arc_mini": 140_899,
+        "maze": 145_794,
+        "sudoku6": 140_000,
+        "arc_mini": 140_771,
     }
     expected_token_mix = {
         "maze": 1_404,
@@ -40,12 +40,10 @@ def test_task_param_counts_and_axial_token_mixing() -> None:
             for block in model.net.blocks
         )
         assert token_mix_params == expected_token_mix[name]
-        assert model.y_init.shape == (1, 1, model.dim)
-        assert model.z_init.shape == (1, 1, model.dim)
+        assert model.h_init.shape == (1, 1, model.dim)
 
-        y, z = model.init_states(batch_size=4, device=torch.device("cpu"))
-        assert y.shape == (4, spec.seq_len, model.dim)
-        assert z.shape == (4, spec.seq_len, model.dim)
+        h = model.init_state(batch_size=4, device=torch.device("cpu"))
+        assert h.shape == (4, spec.seq_len, model.dim)
 
 
 def test_inferred_square_grid_matches_explicit_grid() -> None:
