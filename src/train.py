@@ -66,6 +66,7 @@ def train_model_for_task(
     last_exact = 0.0
     last_fp_loss = 0.0
     last_halt_loss = 0.0
+    maze_loss_mode = spec.name == "maze"
 
     # Lightweight fresh ring buffer of detached end-of-horizon latent states.
     # Small capacity keeps replayed states on-policy (1-2 optimizer steps old)
@@ -85,10 +86,9 @@ def train_model_for_task(
     replay_ptr = 0
     replay_batches = 0
 
-    ema_decay = 0.85
-    ema_start_progress = 0.88
-    ema_params: list[torch.Tensor] | None = None
-    ema_updates = 0
+    model_params = list(model.parameters())
+    ema_params = [p.detach().clone() for p in model_params]
+    ema_decay = 0.0
 
     model.train()
     while time.perf_counter() < deadline:
@@ -140,20 +140,11 @@ def train_model_for_task(
                 fp_unsolved_scale=fp_unsolved_scale,
                 halt_weight=halt_weight,
                 tail_start_step=3,
+                maze_loss_mode=maze_loss_mode,
             )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model_params, 1.0)
             optimizer.step()
-
-            if progress >= ema_start_progress:
-                with torch.no_grad():
-                    if ema_params is None:
-                        ema_params = [p.detach().clone() for p in model.parameters()]
-                    else:
-                        one_minus = 1.0 - ema_decay
-                        for ep, p in zip(ema_params, model.parameters()):
-                            ep.mul_(ema_decay).add_(p.detach(), alpha=one_minus)
-                    ema_updates += 1
 
             # Push fresh (non-replayed) end-of-horizon states into the ring buffer
             # so replayed items train steps 7..12 without accumulating stale multi-hop drift.
@@ -181,15 +172,18 @@ def train_model_for_task(
                 replay_size = min(replay_capacity, replay_size + take)
 
             steps += 1
+            ema_decay = min(0.995, (1.0 + steps) / (10.0 + steps))
+            with torch.no_grad():
+                torch._foreach_lerp_(ema_params, model_params, 1.0 - ema_decay)
+
             last_loss = float(loss.item())
             last_exact = float(batch_meta["train_exact_batch"])
             last_fp_loss = float(batch_meta["train_fp_loss"])
             last_halt_loss = float(batch_meta["train_halt_loss"])
 
-    if ema_params is not None:
-        with torch.no_grad():
-            for p, ep in zip(model.parameters(), ema_params):
-                p.copy_(ep)
+    with torch.no_grad():
+        for p, ema_p in zip(model_params, ema_params):
+            p.copy_(ema_p)
 
     meta = {
         "steps": steps,
@@ -198,12 +192,12 @@ def train_model_for_task(
         "aug_total_sec": round(aug_total_sec, 4),
         "aug_ms_per_batch": round((aug_total_sec * 1000.0) / max(1, steps), 4),
         "augmentation": AUGMENTATION_MODES.get(spec.name, "none"),
+        "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
         "final_fp_loss": round(last_fp_loss, 5),
         "final_halt_loss": round(last_halt_loss, 4),
         "replay_batches": replay_batches,
-        "ema_updates": ema_updates,
         "fp_weight": fp_weight,
         "halt_weight": halt_weight,
         "num_train_samples": n_samples,

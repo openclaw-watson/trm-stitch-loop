@@ -26,8 +26,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return x * norm * self.weight
+        return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
 
 
 class AxialConvMixerBlock(nn.Module):
@@ -81,44 +80,76 @@ class AxialConvMixerBlock(nn.Module):
         G = self.groups
         C = D // G
 
-        # Convert once to [B, D, H, W] for depthwise conv and [G, B, C, H, W] for grouped axial bmm
-        h = self.norm_spatial(x).permute(0, 3, 1, 2).contiguous()
-        hg = h.view(B, G, C, H, W).transpose(0, 1).contiguous()  # [G, B, C, H, W]
+        h_norm = self.norm_spatial(x)
 
-        # Row mixing across W via G batched SGEMMs
-        h_row = torch.bmm(hg.view(G, B * C * H, W), self.row_weight).view(G, B, C, H, W)
+        if H * W >= 64:
+            # Zero-transpose axial mixing path for larger grids (e.g., 9x9 maze):
+            # Layout [G, H, B, C, W] lets both row mixing (right matmul on W) and
+            # column mixing (left matmul on H) run as G contiguous GEMMs without transposes.
+            h_dw = self.dwconv(h_norm.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+            h_g = h_norm.view(B, H, W, G, C).permute(3, 1, 0, 4, 2).contiguous()
+            h_row = torch.matmul(h_g.view(G, H * B * C, W), self.row_weight).view(G, H, B, C, W)
+            h_col = (self.col_weight.transpose(-1, -2) @ h_g.view(G, H, B * C * W)).view(G, H, B, C, W)
+            spatial_g = h_row + h_col
 
-        # Column mixing across H via G batched SGEMMs
-        h_col = (
-            torch.bmm(hg.transpose(-2, -1).reshape(G, B * C * W, H), self.col_weight)
-            .view(G, B, C, W, H)
-            .transpose(-2, -1)
-        )
+            if self.box_weight is not None and self.box_shape is not None:
+                box_h, box_w = self.box_shape
+                box_size = box_h * box_w
+                n_br = H // box_h
+                n_bc = W // box_w
+                h_box = (
+                    h_g.view(G, n_br, box_h, B, C, n_bc, box_w)
+                    .permute(0, 3, 4, 1, 5, 2, 6)
+                    .reshape(G, B * C * n_br * n_bc, box_size)
+                )
+                h_box = (
+                    torch.matmul(h_box, self.box_weight)
+                    .view(G, B, C, n_br, n_bc, box_h, box_w)
+                    .permute(0, 3, 5, 1, 2, 4, 6)
+                    .reshape(G, H, B, C, W)
+                )
+                spatial_g = spatial_g + h_box
 
-        spatial_g = h_row + h_col
+            x = x + spatial_g.permute(2, 1, 4, 0, 3).reshape(B, H, W, D) + h_dw
+        else:
+            # Batched SGEMM path retained for smaller grids (e.g., 6x6 sudoku6/arc_mini)
+            h = h_norm.permute(0, 3, 1, 2).contiguous()
+            hg = h.view(B, G, C, H, W).transpose(0, 1).contiguous()  # [G, B, C, H, W]
 
-        # Optional 2D box mixing (e.g., 2x3 boxes for 6x6 Sudoku) via G batched SGEMMs
-        if self.box_weight is not None and self.box_shape is not None:
-            box_h, box_w = self.box_shape
-            box_size = box_h * box_w
-            n_br = H // box_h
-            n_bc = W // box_w
-            h_box = (
-                hg.view(G, B, C, n_br, box_h, n_bc, box_w)
-                .permute(0, 1, 2, 3, 5, 4, 6)
-                .reshape(G, B * C * n_br * n_bc, box_size)
+            # Row mixing across W via G batched SGEMMs
+            h_row = torch.bmm(hg.view(G, B * C * H, W), self.row_weight).view(G, B, C, H, W)
+
+            # Column mixing across H via G batched SGEMMs
+            h_col = (
+                torch.bmm(hg.transpose(-2, -1).reshape(G, B * C * W, H), self.col_weight)
+                .view(G, B, C, W, H)
+                .transpose(-2, -1)
             )
-            h_box = (
-                torch.bmm(h_box, self.box_weight)
-                .view(G, B, C, n_br, n_bc, box_h, box_w)
-                .permute(0, 1, 2, 3, 5, 4, 6)
-                .reshape(G, B, C, H, W)
-            )
-            spatial_g = spatial_g + h_box
 
-        # Combine grouped axial/box mixing with 3x3 depthwise 2D convolution
-        spatial = spatial_g.transpose(0, 1).reshape(B, D, H, W) + self.dwconv(h)
-        x = x + spatial.permute(0, 2, 3, 1)
+            spatial_g = h_row + h_col
+
+            # Optional 2D box mixing (e.g., 2x3 boxes for 6x6 Sudoku) via G batched SGEMMs
+            if self.box_weight is not None and self.box_shape is not None:
+                box_h, box_w = self.box_shape
+                box_size = box_h * box_w
+                n_br = H // box_h
+                n_bc = W // box_w
+                h_box = (
+                    hg.view(G, B, C, n_br, box_h, n_bc, box_w)
+                    .permute(0, 1, 2, 3, 5, 4, 6)
+                    .reshape(G, B * C * n_br * n_bc, box_size)
+                )
+                h_box = (
+                    torch.bmm(h_box, self.box_weight)
+                    .view(G, B, C, n_br, n_bc, box_h, box_w)
+                    .permute(0, 1, 2, 3, 5, 4, 6)
+                    .reshape(G, B, C, H, W)
+                )
+                spatial_g = spatial_g + h_box
+
+            # Combine grouped axial/box mixing with 3x3 depthwise 2D convolution
+            spatial = spatial_g.transpose(0, 1).reshape(B, D, H, W) + self.dwconv(h)
+            x = x + spatial.permute(0, 2, 3, 1)
 
         # Channel mixing
         x = x + self.channel_mlp(self.norm_channel(x))
@@ -287,6 +318,9 @@ class TinyRecursiveModel(nn.Module):
         fp_unsolved_scale: float = 0.2,
         halt_weight: float = 0.25,
         tail_start_step: int = 4,
+        maze_loss_mode: bool = False,
+        maze_corridor_weight: float = 1.75,
+        maze_fp_penalty: float = 0.25,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         """Deep supervision loss with fixed-point contraction and calibrated halt supervision.
 
@@ -302,6 +336,18 @@ class TinyRecursiveModel(nn.Module):
         else:
             replay_mask = is_replay.to(device=x.device, dtype=torch.bool)
 
+        if maze_loss_mode:
+            corridor_mask = (targets == 1) | (targets == 4)
+            cell_weights = torch.where(corridor_mask, maze_corridor_weight, 1.0)
+            weight_sum = cell_weights.sum().clamp_min(1.0)
+            open_mask = (targets == 1).float()
+            open_count = open_mask.sum().clamp_min(1.0)
+        else:
+            cell_weights = None
+            weight_sum = None
+            open_mask = None
+            open_count = None
+
         total_loss = torch.zeros((), device=x.device)
         total_fp = torch.zeros((), device=x.device)
         total_halt = torch.zeros((), device=x.device)
@@ -315,7 +361,26 @@ class TinyRecursiveModel(nn.Module):
             # do not interfere with 2D spatial reasoning representations in self.net.
             halt_logit = self.halt_head(h_next.detach().mean(dim=1)).squeeze(-1)
 
-            ce_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+            if maze_loss_mode:
+                assert cell_weights is not None and weight_sum is not None
+                per_cell_ce = F.cross_entropy(
+                    logits.reshape(-1, self.vocab_size),
+                    targets.reshape(-1),
+                    reduction="none",
+                    label_smoothing=0.0,
+                ).view_as(targets)
+                ce_loss = (per_cell_ce * cell_weights).sum() / weight_sum
+                if maze_fp_penalty > 0.0 and self.vocab_size > 4:
+                    assert open_mask is not None and open_count is not None
+                    path_prob = F.softmax(logits, dim=-1)[..., 4]
+                    fp_loss_maze = (path_prob * open_mask).sum() / open_count
+                    ce_loss = ce_loss + maze_fp_penalty * fp_loss_maze
+            else:
+                ce_loss = F.cross_entropy(
+                    logits.reshape(-1, self.vocab_size),
+                    targets.reshape(-1),
+                    label_smoothing=0.0,
+                )
 
             with torch.no_grad():
                 preds = logits.argmax(dim=-1)
@@ -365,9 +430,19 @@ class TinyRecursiveModel(nn.Module):
         x: torch.Tensor,
         targets: torch.Tensor,
         n_sup_steps: int | None = None,
+        maze_loss_mode: bool = False,
+        maze_corridor_weight: float = 1.75,
+        maze_fp_penalty: float = 0.25,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer refinement steps."""
-        loss, meta, _ = self.compute_loss_and_state(x, targets, n_sup_steps=n_sup_steps)
+        loss, meta, _ = self.compute_loss_and_state(
+            x,
+            targets,
+            n_sup_steps=n_sup_steps,
+            maze_loss_mode=maze_loss_mode,
+            maze_corridor_weight=maze_corridor_weight,
+            maze_fp_penalty=maze_fp_penalty,
+        )
         return loss, meta
 
     @torch.no_grad()
