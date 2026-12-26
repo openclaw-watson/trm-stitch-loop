@@ -2,7 +2,7 @@
 
 A self-contained, CPU-native **Tiny Recursive Model (TRM / STRM)** research repository built for autonomous scientific discovery with **Google Stitch Loop**.
 
-> **Benchmark v1 Milestone (`v1-94.83`):** Starting from `28.92%` holdout exact match (`6.38 ms/puzzle`), Stitch Loop autonomously climbed to **`94.83%` holdout exact match (`1.09 ms/puzzle`)** across `sudoku6` (`98.75%`), `maze` (`90.50%`), and `arc_mini` (`95.25%`) in ~145K parameters. See git tag [`v1-94.83`](../../releases/tag/v1-94.83).
+> **Benchmark v1 Final Champion (`v1-final-97.08`):** Starting from `28.92%` holdout exact match (`6.38 ms/puzzle`), Stitch Loop autonomously climbed to **`97.08%` holdout exact match (`0.67 ms/puzzle`)** in just **~81K parameters** across `sudoku6` (`99.25%`), `maze` (`97.00%`), and `arc_mini` (`95.00%`). See git tag [`v1-final-97.08`](../../releases/tag/v1-final-97.08).
 
 ---
 
@@ -16,6 +16,12 @@ Benchmark v2 removes all task-specific shortcuts (`eval/benchmark.py` passes onl
 | `maze15` | 15×15 (225) | 15×15 (225) | 5 | 2,000 | 15×15 shortest-path planning (path ≥ 16) |
 | `maze_ood` | **9×9 (81)** | **15×15 (225)** | 5 | 2,000 | **Zero-shot OOD size/depth extrapolation** |
 | `arc_comp` | 8×8 (64) | 8×8 (64) | 12 | 2,000 | 6 compositional 2-step 2D visual-spatial rules |
+
+### Verified Benchmark v2 Baseline (`d16810b` on GitHub Actions CPU)
+| Split | Composite EM | `sudoku9` *(Blank Acc)* | `maze15` *(Path F1)* | `maze_ood` *(9×9→15×15)* | `arc_comp` | Infer ms | Guardrails |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Dev** | **7.37%** | 0.00% *(57.0%)* | 0.00% *(0.175)* | 0.00% *(F1 0.592)* | 29.50% | 5.74 ms | Pass |
+| **Holdout (Official)** | **7.13%** | 0.00% *(56.6%)* | 0.00% *(0.197)* | **0.50%** *(F1 0.599)* | 28.00% | 5.66 ms | Pass |
 
 ### Guardrails Enforced Automatically in CI
 - `eval/` and `.github/workflows/` immutable on PRs
