@@ -17,6 +17,13 @@ from eval.tasks import TaskSpec
 from src.data_gen import AUGMENTATION_MODES, augment_batch, build_training_tensors
 from src.model import TinyRecursiveModel
 
+# Aligned per-task refinement horizons shared between training supervision and inference.
+TASK_MAX_STEPS: dict[str, int] = {
+    "sudoku6": 8,
+    "maze": 4,
+    "arc_mini": 4,
+}
+
 
 def train_model_for_task(
     spec: TaskSpec,
@@ -36,14 +43,19 @@ def train_model_for_task(
     aug_gen = torch.Generator(device="cpu")
     aug_gen.manual_seed(seed * 10007 + 97)
 
+    base_sup_steps = 4
+    task_max_steps = TASK_MAX_STEPS.get(spec.name, base_sup_steps)
+
     model = TinyRecursiveModel(
         vocab_size=spec.vocab_size,
         seq_len=spec.seq_len,
         dim=128,
         depth=2,
         n_latent_steps=4,
-        n_sup_steps=4,
+        n_sup_steps=base_sup_steps,
+        halt_loss_weight=0.5,
     ).to(device)
+    model.infer_max_steps = task_max_steps
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -81,8 +93,12 @@ def train_model_for_task(
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
+            # For tasks needing deeper iterative refinement (e.g. sudoku6), supervise across
+            # the full inference step horizon during the final 15% of the training budget.
+            sup_steps = task_max_steps if (task_max_steps > base_sup_steps and progress >= 0.85) else base_sup_steps
+
             optimizer.zero_grad(set_to_none=True)
-            loss, batch_meta = model.compute_loss(bx, by)
+            loss, batch_meta = model.compute_loss(bx, by, n_sup_steps=sup_steps)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()

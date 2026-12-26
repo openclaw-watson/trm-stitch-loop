@@ -13,6 +13,7 @@ from typing import Any
 import torch
 from eval.tasks import TaskSpec
 from src.model import TinyRecursiveModel
+from src.train import TASK_MAX_STEPS
 
 
 @torch.no_grad()
@@ -22,12 +23,18 @@ def predict_batch(
     spec: TaskSpec,
     batch_size: int = 64,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
+    max_steps = int(getattr(model, "infer_max_steps", TASK_MAX_STEPS.get(spec.name, model.n_sup_steps)))
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
     for i in range(0, x.size(0), batch_size):
         bx = x[i : i + batch_size]
-        preds, exits = model.predict(bx, max_steps=8, halt_threshold=0.85)
+        preds, exits = model.predict(
+            bx,
+            max_steps=max_steps,
+            halt_threshold=0.75,
+            stability_conf_threshold=0.85,
+        )
         preds_all.append(preds)
         exit_all.append(exits)
 
@@ -35,6 +42,6 @@ def predict_batch(
     exits_cat = torch.cat(exit_all, dim=0)
     meta = {
         "mean_exit_steps": round(exits_cat.float().mean().item(), 2),
-        "max_steps": 8,
+        "max_steps": max_steps,
     }
     return preds_cat, meta

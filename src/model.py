@@ -82,6 +82,7 @@ class TinyRecursiveModel(nn.Module):
         depth: int = 2,
         n_latent_steps: int = 4,
         n_sup_steps: int = 4,
+        halt_loss_weight: float = 0.5,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -89,6 +90,7 @@ class TinyRecursiveModel(nn.Module):
         self.dim = dim
         self.n_latent_steps = n_latent_steps
         self.n_sup_steps = n_sup_steps
+        self.halt_loss_weight = halt_loss_weight
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.pos_emb = nn.Parameter(torch.randn(1, seq_len, dim) * 0.02)
@@ -99,6 +101,32 @@ class TinyRecursiveModel(nn.Module):
         self.net = MLPMixer1D(seq_len=seq_len, dim=dim, depth=depth)
         self.out_head = nn.Linear(dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
+        self.halt_conf_head = nn.Sequential(
+            nn.Linear(4, 16),
+            nn.GELU(),
+            nn.Linear(16, 1),
+        )
+        self.halt_scale = nn.Parameter(torch.tensor(1.0))
+
+    @staticmethod
+    def _confidence_features(
+        logits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Extract detached per-grid confidence summaries for calibrated halting."""
+        with torch.no_grad():
+            probs = F.softmax(logits, dim=-1)
+            cell_conf = probs.max(dim=-1).values
+            min_conf = cell_conf.min(dim=-1).values
+            mean_conf = cell_conf.mean(dim=-1)
+            log_joint = cell_conf.clamp_min(1e-6).log().sum(dim=-1)
+            joint_conf = log_joint.exp().clamp(1e-4, 1.0 - 1e-4)
+            base_logit = torch.logit(joint_conf)
+            log_joint_scaled = log_joint.clamp_min(-10.0) / 10.0
+            conf_feats = torch.stack(
+                [min_conf, mean_conf, joint_conf, log_joint_scaled],
+                dim=-1,
+            )
+        return conf_feats, base_logit, min_conf
 
     def init_states(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         y = self.y_init.expand(batch_size, -1, -1).to(device)
@@ -128,7 +156,9 @@ class TinyRecursiveModel(nn.Module):
         # Detach recurrent states between supervision steps (TRM trick for fast CPU training)
         y, z = self.latent_recursion(x_emb, y, z)
         logits = self.out_head(y)
-        halt_logit = self.halt_head(y.mean(dim=1)).squeeze(-1)
+        conf_feats, base_logit, _ = self._confidence_features(logits)
+        halt_residual = self.halt_head(y.mean(dim=1)).squeeze(-1) + self.halt_conf_head(conf_feats).squeeze(-1)
+        halt_logit = self.halt_scale * base_logit + halt_residual
         return y.detach(), z.detach(), logits, halt_logit
 
     def compute_loss(
@@ -144,6 +174,7 @@ class TinyRecursiveModel(nn.Module):
 
         total_loss = torch.zeros((), device=x.device)
         last_logits = None
+        last_halt_logit = None
         for _ in range(steps):
             y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
             ce_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
@@ -152,45 +183,78 @@ class TinyRecursiveModel(nn.Module):
                 exact_ok = (logits.argmax(dim=-1) == targets).all(dim=1).float()
             halt_loss = F.binary_cross_entropy_with_logits(halt_logit, exact_ok)
 
-            total_loss = total_loss + ce_loss + 0.1 * halt_loss
+            total_loss = total_loss + ce_loss + self.halt_loss_weight * halt_loss
             last_logits = logits
+            last_halt_logit = halt_logit
 
-        assert last_logits is not None
+        assert last_logits is not None and last_halt_logit is not None
         with torch.no_grad():
             exact_acc = (last_logits.argmax(dim=-1) == targets).all(dim=1).float().mean().item()
-        return total_loss / steps, {"train_exact_batch": exact_acc}
+            halt_prob_max = torch.sigmoid(last_halt_logit).max().item()
+        return total_loss / steps, {
+            "train_exact_batch": exact_acc,
+            "train_halt_prob_max": halt_prob_max,
+        }
 
     @torch.no_grad()
     def predict(
         self,
         x: torch.Tensor,
-        max_steps: int = 8,
-        halt_threshold: float = 0.85,
+        max_steps: int | None = None,
+        halt_threshold: float = 0.75,
+        stability_conf_threshold: float | None = 0.85,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Iterative test-time refinement with early halting."""
-        x_emb = self.token_emb(x) + self.pos_emb
+        """Iterative test-time refinement with calibrated halting, confidence-gated stability, and active-batch compaction."""
+        steps_budget = self.n_sup_steps if max_steps is None else max_steps
         B = x.size(0)
-        y, z = self.init_states(B, x.device)
+        device = x.device
 
         final_preds = torch.zeros_like(x)
-        halted = torch.zeros(B, dtype=torch.bool, device=x.device)
-        exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=x.device)
+        exit_steps = torch.full((B,), steps_budget, dtype=torch.long, device=device)
+        if B == 0 or steps_budget <= 0:
+            return final_preds, exit_steps
 
-        for step in range(1, max_steps + 1):
+        active_idx = torch.arange(B, device=device)
+        x_emb = self.token_emb(x) + self.pos_emb
+        y, z = self.init_states(B, device)
+        prev_preds: torch.Tensor | None = None
+
+        for step in range(1, steps_budget + 1):
             y, z, logits, halt_logit = self.forward_step(x_emb, y, z)
             preds = logits.argmax(dim=-1)
             halt_prob = torch.sigmoid(halt_logit)
 
-            newly_halted = (~halted) & (halt_prob >= halt_threshold)
-            if newly_halted.any():
-                final_preds[newly_halted] = preds[newly_halted]
-                exit_steps[newly_halted] = step
-                halted = halted | newly_halted
+            should_halt = halt_prob >= halt_threshold
 
-            if halted.all():
+            if prev_preds is not None and stability_conf_threshold is not None:
+                stable = (preds == prev_preds).all(dim=1)
+                if stable.any():
+                    probs = F.softmax(logits[stable], dim=-1)
+                    min_conf = probs.max(dim=-1).values.min(dim=-1).values
+                    confident_stable = torch.zeros_like(should_halt)
+                    confident_stable[stable] = min_conf >= stability_conf_threshold
+                    should_halt = should_halt | confident_stable
+
+            if step == steps_budget:
+                final_preds[active_idx] = preds
+                exit_steps[active_idx] = step
                 break
 
-        if (~halted).any():
-            final_preds[~halted] = preds[~halted]
+            if should_halt.any():
+                halted_orig_idx = active_idx[should_halt]
+                final_preds[halted_orig_idx] = preds[should_halt]
+                exit_steps[halted_orig_idx] = step
+
+                keep = ~should_halt
+                if not keep.any():
+                    break
+
+                active_idx = active_idx[keep]
+                x_emb = x_emb[keep]
+                y = y[keep]
+                z = z[keep]
+                prev_preds = preds[keep]
+            else:
+                prev_preds = preds
 
         return final_preds, exit_steps
