@@ -184,28 +184,39 @@ class TinyRecursiveModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Iterative test-time refinement with early halting."""
         B = x.size(0)
-        final_preds = torch.zeros_like(x)
         exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=x.device)
         if B == 0 or max_steps <= 0:
-            return final_preds, exit_steps
+            return torch.zeros_like(x), exit_steps
 
         x_emb = self.token_emb(x) + self.pos_emb
         h = self.init_state(B, x.device)
-        active_idx = torch.arange(B, device=x.device)
+        final_preds: torch.Tensor | None = None
+        active_idx: torch.Tensor | None = None
 
         for step in range(1, max_steps + 1):
             h, logits, halt_logit = self.forward_step(x_emb, h)
 
             if step == max_steps:
-                final_preds[active_idx] = logits.argmax(dim=-1)
+                preds = logits.argmax(dim=-1)
+                if final_preds is None:
+                    return preds, exit_steps
+                assert active_idx is not None
+                final_preds[active_idx] = preds
                 break
 
             if step < min_steps:
                 continue
 
-            halt_prob = torch.sigmoid(halt_logit)
-            done_mask = halt_prob >= halt_threshold
+            done_mask = torch.sigmoid(halt_logit) >= halt_threshold
             if done_mask.any():
+                if final_preds is None:
+                    if done_mask.all():
+                        exit_steps.fill_(step)
+                        return logits.argmax(dim=-1), exit_steps
+                    final_preds = torch.zeros_like(x)
+                    active_idx = torch.arange(B, device=x.device)
+
+                assert active_idx is not None
                 done_idx = active_idx[done_mask]
                 final_preds[done_idx] = logits[done_mask].argmax(dim=-1)
                 exit_steps[done_idx] = step
@@ -217,4 +228,5 @@ class TinyRecursiveModel(nn.Module):
                 x_emb = x_emb[keep_mask]
                 h = h[keep_mask]
 
+        assert final_preds is not None
         return final_preds, exit_steps
