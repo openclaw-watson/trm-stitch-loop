@@ -70,9 +70,8 @@ def test_predict_active_batch_compaction_and_order() -> None:
 
     def fake_forward_step(
         x_emb: torch.Tensor,
-        y: torch.Tensor,
-        z: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         step_counter["step"] += 1
         step = step_counter["step"]
         b = x_emb.size(0)
@@ -91,7 +90,7 @@ def test_predict_active_batch_compaction_and_order() -> None:
         elif step == 2:
             # Remaining active items are [0, 2]; item 0 (local index 0) halts at step 2
             halt_logit[0] = 10.0
-        return y, z, logits, halt_logit
+        return h, logits, halt_logit
 
     model.forward_step = fake_forward_step  # type: ignore[method-assign]
     x = torch.zeros((4, 6), dtype=torch.long)
@@ -120,9 +119,8 @@ def test_predict_confidence_gated_stability_halting() -> None:
 
     def fake_forward_step(
         x_emb: torch.Tensor,
-        y: torch.Tensor,
-        z: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         step_counter["step"] += 1
         step = step_counter["step"]
         b = x_emb.size(0)
@@ -144,7 +142,7 @@ def test_predict_confidence_gated_stability_halting() -> None:
             logits[0, :, 2] = 0.5
             if b > 1:
                 logits[1, :, 4] = 10.0  # item 2 now stable (4 == 4) + high conf -> halt at step 3
-        return y, z, logits, halt_logit
+        return h, logits, halt_logit
 
     model.forward_step = fake_forward_step  # type: ignore[method-assign]
     x = torch.zeros((3, 4), dtype=torch.long)

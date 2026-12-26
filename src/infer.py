@@ -24,6 +24,9 @@ def predict_batch(
     batch_size: int = 64,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     max_steps = int(getattr(model, "infer_max_steps", TASK_MAX_STEPS.get(spec.name, model.n_sup_steps)))
+    min_steps = 1
+    halt_threshold = 0.75
+    stability_conf_threshold = 0.85
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
@@ -32,8 +35,9 @@ def predict_batch(
         preds, exits = model.predict(
             bx,
             max_steps=max_steps,
-            halt_threshold=0.75,
-            stability_conf_threshold=0.85,
+            halt_threshold=halt_threshold,
+            stability_conf_threshold=stability_conf_threshold,
+            min_steps=min_steps,
         )
         preds_all.append(preds)
         exit_all.append(exits)
@@ -43,5 +47,7 @@ def predict_batch(
     meta = {
         "mean_exit_steps": round(exits_cat.float().mean().item(), 2),
         "max_steps": max_steps,
+        "min_steps": min_steps,
+        "halt_threshold": halt_threshold,
     }
     return preds_cat, meta

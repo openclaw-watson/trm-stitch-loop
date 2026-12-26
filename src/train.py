@@ -20,8 +20,8 @@ from src.model import TinyRecursiveModel
 # Aligned per-task refinement horizons shared between training supervision and inference.
 TASK_MAX_STEPS: dict[str, int] = {
     "sudoku6": 8,
-    "maze": 4,
-    "arc_mini": 4,
+    "maze": 6,
+    "arc_mini": 6,
 }
 
 
@@ -43,7 +43,7 @@ def train_model_for_task(
     aug_gen = torch.Generator(device="cpu")
     aug_gen.manual_seed(seed * 10007 + 97)
 
-    base_sup_steps = 4
+    base_sup_steps = 6
     task_max_steps = TASK_MAX_STEPS.get(spec.name, base_sup_steps)
 
     model = TinyRecursiveModel(
@@ -51,9 +51,11 @@ def train_model_for_task(
         seq_len=spec.seq_len,
         dim=128,
         depth=2,
-        n_latent_steps=4,
         n_sup_steps=base_sup_steps,
         halt_loss_weight=0.5,
+        ema_alpha_min=0.3,
+        ema_alpha_max=0.7,
+        ema_alpha_eval=0.5,
     ).to(device)
     model.infer_max_steps = task_max_steps
 
