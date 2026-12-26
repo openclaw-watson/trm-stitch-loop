@@ -64,6 +64,11 @@ def train_model_for_task(
     aug_total_sec = 0.0
     last_loss = float("nan")
     last_exact = 0.0
+    maze_loss_mode = spec.name == "maze"
+
+    model_params = list(model.parameters())
+    ema_params = [p.detach().clone() for p in model_params]
+    ema_decay = 0.0
 
     model.train()
     while time.perf_counter() < deadline:
@@ -87,14 +92,22 @@ def train_model_for_task(
                 pg["lr"] = lr
 
             optimizer.zero_grad(set_to_none=True)
-            loss, batch_meta = model.compute_loss(bx, by)
+            loss, batch_meta = model.compute_loss(bx, by, maze_loss_mode=maze_loss_mode)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model_params, 1.0)
             optimizer.step()
 
             steps += 1
+            ema_decay = min(0.995, (1.0 + steps) / (10.0 + steps))
+            with torch.no_grad():
+                torch._foreach_lerp_(ema_params, model_params, 1.0 - ema_decay)
+
             last_loss = float(loss.item())
             last_exact = float(batch_meta["train_exact_batch"])
+
+    with torch.no_grad():
+        for p, ema_p in zip(model_params, ema_params):
+            p.copy_(ema_p)
 
     meta = {
         "steps": steps,
@@ -103,6 +116,7 @@ def train_model_for_task(
         "aug_total_sec": round(aug_total_sec, 4),
         "aug_ms_per_batch": round((aug_total_sec * 1000.0) / max(1, steps), 4),
         "augmentation": AUGMENTATION_MODES.get(spec.name, "none"),
+        "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
         "num_train_samples": n_samples,
