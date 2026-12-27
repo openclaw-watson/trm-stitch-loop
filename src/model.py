@@ -30,27 +30,29 @@ class RMSNorm(nn.Module):
         return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
 
 
-def _apply_rope_1d(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply 1D rotary position embeddings along the sequence axis.
+def _apply_rope_1d_complex(x: torch.Tensor, cis: torch.Tensor) -> torch.Tensor:
+    """Apply 1D rotary position embeddings via complex multiplication.
 
     Args:
-        x: Tensor of shape [..., L, head_dim] where head_dim is even.
-        cos: Cosine frequencies of shape [L, head_dim // 2].
-        sin: Sine frequencies of shape [L, head_dim // 2].
+        x: Contiguous tensor of shape [..., L, head_dim] where head_dim is even.
+        cis: Complex frequencies of shape [L, head_dim // 2] (with optional scale folded in).
     """
-    half = x.size(-1) // 2
-    x1 = x[..., :half]
-    x2 = x[..., half:]
-    return torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    orig_dtype = x.dtype
+    if orig_dtype not in (torch.float32, torch.float64):
+        x = x.float()
+    x_complex = torch.view_as_complex(x.reshape(*x.shape[:-1], -1, 2))
+    out = torch.view_as_real(x_complex * cis).flatten(-2)
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 class AxialRoPESelfAttention2D(nn.Module):
     """Lightweight resolution-invariant 2D RoPE relative axial self-attention.
 
-    Computes 1D rotary frequencies dynamically from the active grid height H and
-    width W at forward time, with no fixed grid-size buffers or position tables.
-    Shares a narrow bottleneck QKV projection across row and column axes and
-    uses fused ``F.scaled_dot_product_attention`` for low CPU overhead.
+    Computes 1D rotary frequencies dynamically for any active grid height H and
+    width W with an ephemeral per-(length, device, dtype) cache across recursion
+    steps (no fixed grid-size buffers or position tables). Uses a shared narrow
+    bottleneck QKV projection, complex-multiply RoPE with folded 1/sqrt(d) scale,
+    and 3D batched matmul for low CPU overhead.
     """
 
     def __init__(
@@ -70,6 +72,7 @@ class AxialRoPESelfAttention2D(nn.Module):
         self.attn_dim = attn_dim
         self.num_heads = num_heads
         self.head_dim = head_dim
+        self._scale_sqrt = head_dim ** -0.25
 
         # Shared narrow bottleneck QKV projection across row and column axes
         self.qkv = nn.Linear(dim, 3 * attn_dim, bias=False)
@@ -78,44 +81,56 @@ class AxialRoPESelfAttention2D(nn.Module):
 
         inv_freq = 1.0 / (rope_base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._cis_cache: dict[tuple[int, torch.device, torch.dtype], torch.Tensor] = {}
 
-    def _attend_1d(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-    ) -> torch.Tensor:
-        q = _apply_rope_1d(q, cos, sin)
-        k = _apply_rope_1d(k, cos, sin)
-        return F.scaled_dot_product_attention(q, k, v)
+    def _get_cis(self, length: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Return cached complex RoPE frequencies [length, head_dim // 2] with scale^(1/2) folded in."""
+        eff_dtype = dtype if dtype in (torch.float32, torch.float64) else torch.float32
+        key = (length, device, eff_dtype)
+        cis = self._cis_cache.get(key)
+        if cis is None:
+            pos = torch.arange(length, device=device, dtype=torch.float32)
+            freqs = torch.outer(pos, self.inv_freq.to(device=device, dtype=torch.float32))
+            cos = (freqs.cos() * self._scale_sqrt).to(eff_dtype)
+            sin = (freqs.sin() * self._scale_sqrt).to(eff_dtype)
+            cis = torch.complex(cos, sin)
+            if len(self._cis_cache) >= 16:
+                self._cis_cache.clear()
+            self._cis_cache[key] = cis
+        return cis
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         # h: [B, H, W, D]
         B, H, W, _ = h.shape
-        l_max = max(H, W)
-        pos = torch.arange(l_max, device=h.device, dtype=self.inv_freq.dtype)
-        freqs = torch.outer(pos, self.inv_freq)
-        cos = freqs.cos().to(h.dtype)
-        sin = freqs.sin().to(h.dtype)
+        nh = self.num_heads
+        hd = self.head_dim
 
-        qkv = self.qkv(h).view(B, H, W, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=3)
+        cis_w = self._get_cis(W, h.device, h.dtype)
+        cis_h = cis_w if H == W else self._get_cis(H, h.device, h.dtype)
 
-        # Row-axis self-attention (sequence length W)
-        qr = q.permute(0, 1, 3, 2, 4)  # [B, H, num_heads, W, head_dim]
-        kr = k.permute(0, 1, 3, 2, 4)
-        vr = v.permute(0, 1, 3, 2, 4)
-        out_r = self._attend_1d(qr, kr, vr, cos[:W], sin[:W])
-        out_r = out_r.permute(0, 1, 3, 2, 4).reshape(B, H, W, self.attn_dim)
+        qkv = self.qkv(h).view(B, H, W, 3, nh, hd)
 
-        # Column-axis self-attention (sequence length H)
-        qc = q.permute(0, 2, 3, 1, 4)  # [B, W, num_heads, H, head_dim]
-        kc = k.permute(0, 2, 3, 1, 4)
-        vc = v.permute(0, 2, 3, 1, 4)
-        out_c = self._attend_1d(qc, kc, vc, cos[:H], sin[:H])
-        out_c = out_c.permute(0, 3, 1, 2, 4).reshape(B, H, W, self.attn_dim)
+        # Row-axis self-attention (sequence length W, batched over B * H * num_heads)
+        qkv_r = qkv.permute(3, 0, 1, 4, 2, 5).reshape(3, B * H * nh, W, hd)
+        qk_r = _apply_rope_1d_complex(qkv_r[:2], cis_w)
+        attn_r = F.softmax(torch.bmm(qk_r[0], qk_r[1].transpose(1, 2)), dim=-1)
+        out_r = (
+            torch.bmm(attn_r, qkv_r[2])
+            .view(B, H, nh, W, hd)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(B, H, W, self.attn_dim)
+        )
+
+        # Column-axis self-attention (sequence length H, batched over B * W * num_heads)
+        qkv_c = qkv.permute(3, 0, 2, 4, 1, 5).reshape(3, B * W * nh, H, hd)
+        qk_c = _apply_rope_1d_complex(qkv_c[:2], cis_h)
+        attn_c = F.softmax(torch.bmm(qk_c[0], qk_c[1].transpose(1, 2)), dim=-1)
+        out_c = (
+            torch.bmm(attn_c, qkv_c[2])
+            .view(B, W, nh, H, hd)
+            .permute(0, 3, 1, 2, 4)
+            .reshape(B, H, W, self.attn_dim)
+        )
 
         return self.out_proj(torch.cat((out_r, out_c), dim=-1))
 

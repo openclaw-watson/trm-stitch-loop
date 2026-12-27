@@ -111,3 +111,29 @@ def test_rope_axial_attention_is_position_sensitive() -> None:
     # Check an unswapped cell (e.g., col 0): its relative offsets to cols 1 and 4 changed
     assert not torch.allclose(out[:, :, 0, :], out_perm[:, :, 0, :], atol=1e-5)
 
+
+def test_rope_axial_attention_caches_frequencies_dynamically() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import AxialRoPESelfAttention2D
+
+    torch.manual_seed(11)
+    attn = AxialRoPESelfAttention2D(dim=64, attn_dim=32, num_heads=4)
+    assert len(attn._cis_cache) == 0
+
+    h1 = torch.randn(2, 8, 8, 64)
+    out1 = attn(h1)
+    assert len(attn._cis_cache) == 1
+    out2 = attn(h1)
+    assert len(attn._cis_cache) == 1
+    assert torch.allclose(out1, out2)
+
+    # Arbitrary rectangular shape adds distinct H and W entries dynamically
+    h_rect = torch.randn(2, 7, 13, 64)
+    out_rect = attn(h_rect)
+    assert out_rect.shape == h_rect.shape
+    assert len(attn._cis_cache) == 3
+
+    # Cache must not leak into state_dict (strictly ephemeral, zero fixed grid buffers)
+    assert all("cis" not in k for k in attn.state_dict().keys())
+
+
