@@ -13,6 +13,8 @@ STITCH LOOP RESEARCH SURFACE (ALL CHANGES MUST BE DOMAIN-AGNOSTIC):
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -78,7 +80,7 @@ class ResolutionInvariantNet(nn.Module):
 
 
 class TinyRecursiveModel(nn.Module):
-    """Resolution-invariant Tiny Recursive Model with STRM single-state EMA updates."""
+    """Resolution-invariant Tiny Recursive Model with multi-timescale STRM and slow-channel readout."""
 
     def __init__(
         self,
@@ -86,15 +88,22 @@ class TinyRecursiveModel(nn.Module):
         dim: int = 128,
         depth: int = 2,
         n_sup_steps: int = 6,
-        ema_alpha_min: float = 0.3,
-        ema_alpha_max: float = 0.7,
-        ema_alpha_eval: float = 0.5,
+        ema_alpha_min: float = 0.05,
+        ema_alpha_max: float = 0.85,
+        alpha_jitter_std: float = 0.35,
+        slow_dim: int | None = None,
     ) -> None:
         super().__init__()
-        if not (0.0 < ema_alpha_min <= ema_alpha_max <= 1.0):
-            raise ValueError(f"Expected 0 < ema_alpha_min <= ema_alpha_max <= 1, got [{ema_alpha_min}, {ema_alpha_max}]")
-        if not (0.0 < ema_alpha_eval <= 1.0):
-            raise ValueError(f"Expected 0 < ema_alpha_eval <= 1, got {ema_alpha_eval}")
+        if not (0.0 < ema_alpha_min <= ema_alpha_max < 1.0):
+            raise ValueError(
+                f"Expected 0 < ema_alpha_min <= ema_alpha_max < 1, got [{ema_alpha_min}, {ema_alpha_max}]"
+            )
+        if alpha_jitter_std < 0.0:
+            raise ValueError(f"Expected alpha_jitter_std >= 0, got {alpha_jitter_std}")
+
+        resolved_slow_dim = max(1, dim // 2) if slow_dim is None else slow_dim
+        if not (0 < resolved_slow_dim <= dim):
+            raise ValueError(f"Expected 0 < slow_dim <= dim ({dim}), got {resolved_slow_dim}")
 
         self.vocab_size = vocab_size
         self.dim = dim
@@ -102,28 +111,44 @@ class TinyRecursiveModel(nn.Module):
         self.n_sup_steps = n_sup_steps
         self.ema_alpha_min = ema_alpha_min
         self.ema_alpha_max = ema_alpha_max
-        self.ema_alpha_eval = ema_alpha_eval
+        self.alpha_jitter_std = alpha_jitter_std
+        self.slow_dim = resolved_slow_dim
+
+        # Log-spaced per-channel EMA rates from fast working-memory (index 0) to slow readout (index dim - 1)
+        alpha_init = torch.exp(
+            torch.linspace(math.log(ema_alpha_max), math.log(ema_alpha_min), steps=dim)
+        )
+        self.log_alpha_c = nn.Parameter(torch.logit(alpha_init))
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.h_init = nn.Parameter(torch.randn(1, 1, 1, dim) * 0.02)
 
         self.net = ResolutionInvariantNet(dim=dim, depth=depth)
-        self.out_head = nn.Linear(dim, vocab_size)
+        self.out_head = nn.Linear(self.slow_dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
 
     def init_state(self, batch_size: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
         return self.h_init.expand(batch_size, grid_h, grid_w, -1).to(device)
 
-    def _sample_alpha(self, x_emb: torch.Tensor) -> torch.Tensor | float:
-        if not self.training:
-            return self.ema_alpha_eval
-        if self.ema_alpha_min == self.ema_alpha_max:
-            return self.ema_alpha_min
-        return torch.empty(
-            (x_emb.size(0), 1, 1, 1),
-            device=x_emb.device,
-            dtype=x_emb.dtype,
-        ).uniform_(self.ema_alpha_min, self.ema_alpha_max)
+    def get_alpha(self) -> torch.Tensor:
+        """Return per-channel EMA decay rates alpha_c = sigmoid(log_alpha_c) of shape [D]."""
+        return torch.sigmoid(self.log_alpha_c)
+
+    def _slow_channels(self, h: torch.Tensor) -> torch.Tensor:
+        """Extract the slowest slow_dim readout channels from state h[..., D]."""
+        return h[..., -self.slow_dim :]
+
+    def _sample_alpha(self, x_emb: torch.Tensor) -> torch.Tensor:
+        log_alpha = self.log_alpha_c.to(device=x_emb.device, dtype=x_emb.dtype).view(1, 1, 1, self.dim)
+        if self.training and self.alpha_jitter_std > 0.0:
+            # Per-sample logit-space jitter preserves fast-to-slow channel ordering while varying step rate
+            jitter = torch.empty(
+                (x_emb.size(0), 1, 1, 1),
+                device=x_emb.device,
+                dtype=x_emb.dtype,
+            ).uniform_(-self.alpha_jitter_std, self.alpha_jitter_std)
+            log_alpha = log_alpha + jitter
+        return torch.sigmoid(log_alpha)
 
     def _strm_step_with_cand(
         self,
@@ -148,7 +173,7 @@ class TinyRecursiveModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one supervision step on [B, H, W, D] tensors."""
         h = self.strm_step(x_emb, h)
-        logits = self.out_head(h)  # [B, H, W, V]
+        logits = self.out_head(self._slow_channels(h))  # [B, H, W, V]
         halt_logit = self.halt_head(h.mean(dim=(1, 2))).squeeze(-1)  # [B]
         return h.detach(), logits, halt_logit
 
@@ -189,7 +214,7 @@ class TinyRecursiveModel(nn.Module):
         for step_idx in range(1, steps + 1):
             h_prev = h.detach()
             h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev)
-            logits = self.out_head(h_next)  # [B, H, W, V]
+            logits = self.out_head(self._slow_channels(h_next))  # [B, H, W, V]
             flat_logits = logits.reshape(B, grid_h * grid_w, self.vocab_size)
             # Detach h_next for halt_head so spatially uniform halt gradients
             # do not interfere with 2D spatial reasoning representations in self.net.
@@ -268,13 +293,18 @@ class TinyRecursiveModel(nn.Module):
         grid_h: int,
         grid_w: int,
         max_steps: int = 12,
-        halt_threshold: float = 0.85,
-        min_steps: int = 6,
+        min_steps: int = 3,
+        patience: int | None = None,
+        halt_threshold: float | None = None,
         stability_patience: int = 2,
-        conf_threshold: float = 0.95,
+        conf_threshold: float | None = None,
         return_stats: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-        """Resolution-invariant iterative refinement with stability-gated halting and active-item compaction."""
+        """Resolution-invariant iterative refinement with stability halting and active-item compaction."""
+        effective_patience = stability_patience if patience is None else patience
+        if patience is not None and patience < 1:
+            raise ValueError(f"Expected patience >= 1, got {patience}")
+
         B = x.size(0)
         device = x.device
         final_preds = torch.zeros_like(x)
@@ -312,21 +342,32 @@ class TinyRecursiveModel(nn.Module):
             prev_preds = preds
 
             if step >= min_steps and step < max_steps:
-                if stability_patience > 0:
-                    is_stable = stable_count >= stability_patience
+                if effective_patience > 0:
+                    is_stable = stable_count >= effective_patience
                 else:
                     is_stable = torch.ones(active_idx.size(0), dtype=torch.bool, device=device)
 
                 if is_stable.any():
-                    halt_prob = torch.sigmoid(halt_logit)
-                    halt_gate = halt_prob >= halt_threshold
+                    use_gate = (halt_threshold is not None) or (conf_threshold is not None)
+                    if use_gate:
+                        if halt_threshold is not None:
+                            halt_gate = torch.sigmoid(halt_logit) >= halt_threshold
+                        else:
+                            halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
 
-                    # Compute min-cell confidence only when at least one active item is stable
-                    probs = F.softmax(flat_logits, dim=-1)
-                    min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
-                    conf_gate = min_cell_conf >= conf_threshold
+                        if conf_threshold is not None:
+                            probs = F.softmax(flat_logits, dim=-1)
+                            min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
+                            conf_gate = min_cell_conf >= conf_threshold
+                        else:
+                            conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
 
-                    newly_halted = is_stable & (halt_gate | conf_gate)
+                        newly_halted = is_stable & (halt_gate | conf_gate)
+                    else:
+                        halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                        conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                        newly_halted = is_stable
+
                     if newly_halted.any():
                         halted_global = active_idx[newly_halted]
                         final_preds[halted_global] = preds[newly_halted]
