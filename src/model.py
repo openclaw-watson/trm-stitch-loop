@@ -47,12 +47,14 @@ class AxialRoPESelfAttention2D(nn.Module):
 
     Computes 1D rotary frequencies dynamically from the active grid height H and
     width W at forward time, with no fixed grid-size buffers or position tables.
+    Shares a narrow bottleneck QKV projection across row and column axes and
+    uses fused ``F.scaled_dot_product_attention`` for low CPU overhead.
     """
 
     def __init__(
         self,
         dim: int,
-        attn_dim: int = 64,
+        attn_dim: int = 32,
         num_heads: int = 4,
         rope_base: float = 100.0,
     ) -> None:
@@ -66,10 +68,9 @@ class AxialRoPESelfAttention2D(nn.Module):
         self.attn_dim = attn_dim
         self.num_heads = num_heads
         self.head_dim = head_dim
-        self.scale = head_dim ** -0.5
 
-        # Fused row + column QKV projection in the narrow bottleneck width
-        self.qkv = nn.Linear(dim, 6 * attn_dim, bias=False)
+        # Shared narrow bottleneck QKV projection across row and column axes
+        self.qkv = nn.Linear(dim, 3 * attn_dim, bias=False)
         self.out_proj = nn.Linear(2 * attn_dim, dim, bias=False)
         nn.init.normal_(self.out_proj.weight, std=0.02)
 
@@ -86,9 +87,7 @@ class AxialRoPESelfAttention2D(nn.Module):
     ) -> torch.Tensor:
         q = _apply_rope_1d(q, cos, sin)
         k = _apply_rope_1d(k, cos, sin)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        probs = F.softmax(scores, dim=-1)
-        return torch.matmul(probs, v)
+        return F.scaled_dot_product_attention(q, k, v)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         # h: [B, H, W, D]
@@ -99,20 +98,20 @@ class AxialRoPESelfAttention2D(nn.Module):
         cos = freqs.cos().to(h.dtype)
         sin = freqs.sin().to(h.dtype)
 
-        qkv = self.qkv(h).view(B, H, W, 6, self.num_heads, self.head_dim)
-        qr, kr, vr, qc, kc, vc = qkv.unbind(dim=3)
+        qkv = self.qkv(h).view(B, H, W, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=3)
 
         # Row-axis self-attention (sequence length W)
-        qr = qr.permute(0, 1, 3, 2, 4)  # [B, H, num_heads, W, head_dim]
-        kr = kr.permute(0, 1, 3, 2, 4)
-        vr = vr.permute(0, 1, 3, 2, 4)
+        qr = q.permute(0, 1, 3, 2, 4)  # [B, H, num_heads, W, head_dim]
+        kr = k.permute(0, 1, 3, 2, 4)
+        vr = v.permute(0, 1, 3, 2, 4)
         out_r = self._attend_1d(qr, kr, vr, cos[:W], sin[:W])
         out_r = out_r.permute(0, 1, 3, 2, 4).reshape(B, H, W, self.attn_dim)
 
         # Column-axis self-attention (sequence length H)
-        qc = qc.permute(0, 2, 3, 1, 4)  # [B, W, num_heads, H, head_dim]
-        kc = kc.permute(0, 2, 3, 1, 4)
-        vc = vc.permute(0, 2, 3, 1, 4)
+        qc = q.permute(0, 2, 3, 1, 4)  # [B, W, num_heads, H, head_dim]
+        kc = k.permute(0, 2, 3, 1, 4)
+        vc = v.permute(0, 2, 3, 1, 4)
         out_c = self._attend_1d(qc, kc, vc, cos[:H], sin[:H])
         out_c = out_c.permute(0, 3, 1, 2, 4).reshape(B, H, W, self.attn_dim)
 
@@ -127,7 +126,7 @@ class SpatialConvBlock(nn.Module):
         dim: int,
         channel_expansion: float = 2.0,
         use_axial_attn: bool = True,
-        attn_dim: int = 64,
+        attn_dim: int = 32,
         num_heads: int = 4,
     ) -> None:
         super().__init__()
@@ -174,7 +173,7 @@ class ResolutionInvariantNet(nn.Module):
         self,
         dim: int,
         depth: int = 2,
-        attn_dim: int = 64,
+        attn_dim: int = 32,
         num_heads: int = 4,
     ) -> None:
         super().__init__()
