@@ -61,6 +61,7 @@ def test_default_progress_matches_zero_progress() -> None:
         n_sup_steps=2,
         ema_alpha_min=0.5,
         ema_alpha_max=0.5,
+        alpha_jitter_std=0.0,
     )
     x, y = _make_batch_with_changed_count(4, 81, 10)
 
