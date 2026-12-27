@@ -24,10 +24,8 @@ def predict_batch(
 
     # Scale max_steps mildly with grid perimeter for OOD size extrapolation
     max_steps = max(12, min(24, grid_h + grid_w))
-    min_steps = 6
-    halt_threshold = 0.85
-    conf_threshold = 0.95
-    stability_patience = 2
+    min_steps = 3
+    patience = 2
 
     early_halt_total = 0.0
     halt_head_total = 0.0
@@ -40,10 +38,8 @@ def predict_batch(
             grid_h=grid_h,
             grid_w=grid_w,
             max_steps=max_steps,
-            halt_threshold=halt_threshold,
             min_steps=min_steps,
-            stability_patience=stability_patience,
-            conf_threshold=conf_threshold,
+            patience=patience,
             return_stats=True,
         )
         preds_all.append(preds)
@@ -57,11 +53,10 @@ def predict_batch(
     exits_cat = torch.cat(exit_all, dim=0) if exit_all else torch.empty((0,), dtype=torch.long, device=x.device)
     meta = {
         "mean_exit_steps": round(exits_cat.float().mean().item(), 2) if exits_cat.numel() > 0 else 0.0,
-        "max_steps": max_steps,
+        "patience": patience,
+        "stability_patience": patience,
         "min_steps": min_steps,
-        "halt_threshold": halt_threshold,
-        "conf_threshold": conf_threshold,
-        "stability_patience": stability_patience,
+        "max_steps": max_steps,
         "early_halt_rate": round(early_halt_total / n_total, 4),
         "halt_head_trigger_rate": round(halt_head_total / n_total, 4),
         "conf_trigger_rate": round(conf_total / n_total, 4),
