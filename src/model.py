@@ -30,12 +30,113 @@ class RMSNorm(nn.Module):
         return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
 
 
-class SpatialConvBlock(nn.Module):
-    """Resolution-invariant 2D spatial block: 3x3 depthwise conv + global row/col mean + channel MLP."""
+def _build_1d_rope(
+    max_len: int,
+    head_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    base: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamically compute 1D rotary (cos, sin) tables for positions 0..max_len-1."""
+    pos = torch.arange(max_len, device=device, dtype=torch.float32)
+    freqs = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
+    angles = torch.outer(pos, freqs)  # [max_len, head_dim // 2]
+    return torch.cos(angles).to(dtype=dtype), torch.sin(angles).to(dtype=dtype)
 
-    def __init__(self, dim: int, channel_expansion: float = 2.0) -> None:
+
+def _apply_1d_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply 1D rotary embeddings to x of shape [N, heads, L, head_dim]."""
+    half = x.size(-1) // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+
+
+class BottleneckAxialRoPEAttention(nn.Module):
+    """Resolution-invariant bottleneck 2D axial self-attention with dynamic 1D RoPE and shared QKV."""
+
+    def __init__(
+        self,
+        dim: int,
+        attn_dim: int = 32,
+        num_heads: int = 4,
+        rope_base: float = 10000.0,
+    ) -> None:
+        super().__init__()
+        if attn_dim % num_heads != 0:
+            raise ValueError(f"attn_dim ({attn_dim}) must be divisible by num_heads ({num_heads})")
+        head_dim = attn_dim // num_heads
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim ({head_dim}) must be even for 1D RoPE")
+
+        self.dim = dim
+        self.attn_dim = attn_dim
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        self.rope_base = rope_base
+
+        # Share a single QKV projection across row and column attention passes
+        self.qkv = nn.Linear(dim, 3 * attn_dim, bias=False)
+        self.out_proj = nn.Linear(2 * attn_dim, dim, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        # h: [B, H, W, D]
+        B, H, W, _ = h.shape
+        qkv = self.qkv(h)
+        q, k, v = qkv.chunk(3, dim=-1)  # each [B, H, W, attn_dim]
+
+        cos, sin = _build_1d_rope(
+            max(H, W),
+            self.head_dim,
+            device=h.device,
+            dtype=h.dtype,
+            base=self.rope_base,
+        )
+
+        # Row attention: attend across W for each of the B * H rows
+        q_row = q.reshape(B * H, W, self.num_heads, self.head_dim).transpose(1, 2)
+        k_row = k.reshape(B * H, W, self.num_heads, self.head_dim).transpose(1, 2)
+        v_row = v.reshape(B * H, W, self.num_heads, self.head_dim).transpose(1, 2)
+        cos_w = cos[:W].view(1, 1, W, self.head_dim // 2)
+        sin_w = sin[:W].view(1, 1, W, self.head_dim // 2)
+        q_row = _apply_1d_rope(q_row, cos_w, sin_w)
+        k_row = _apply_1d_rope(k_row, cos_w, sin_w)
+        out_row = F.scaled_dot_product_attention(q_row, k_row, v_row)
+        out_row = out_row.transpose(1, 2).reshape(B, H, W, self.attn_dim)
+
+        # Column attention: attend across H for each of the B * W columns
+        q_col = q.permute(0, 2, 1, 3).reshape(B * W, H, self.num_heads, self.head_dim).transpose(1, 2)
+        k_col = k.permute(0, 2, 1, 3).reshape(B * W, H, self.num_heads, self.head_dim).transpose(1, 2)
+        v_col = v.permute(0, 2, 1, 3).reshape(B * W, H, self.num_heads, self.head_dim).transpose(1, 2)
+        cos_h = cos[:H].view(1, 1, H, self.head_dim // 2)
+        sin_h = sin[:H].view(1, 1, H, self.head_dim // 2)
+        q_col = _apply_1d_rope(q_col, cos_h, sin_h)
+        k_col = _apply_1d_rope(k_col, cos_h, sin_h)
+        out_col = F.scaled_dot_product_attention(q_col, k_col, v_col)
+        out_col = out_col.transpose(1, 2).reshape(B, W, H, self.attn_dim).permute(0, 2, 1, 3)
+
+        return self.out_proj(torch.cat((out_row, out_col), dim=-1))
+
+
+class SpatialConvBlock(nn.Module):
+    """Resolution-invariant 2D spatial block: 3x3 depthwise conv + axial mixing + channel MLP."""
+
+    def __init__(
+        self,
+        dim: int,
+        channel_expansion: float = 2.0,
+        use_axial_attn: bool = False,
+        attn_dim: int = 32,
+        attn_heads: int = 4,
+    ) -> None:
         super().__init__()
         channel_hidden = max(32, int(dim * channel_expansion))
+        self.use_axial_attn = use_axial_attn
 
         self.norm_spatial = RMSNorm(dim)
         self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
@@ -43,11 +144,21 @@ class SpatialConvBlock(nn.Module):
         if self.dwconv.bias is not None:
             nn.init.zeros_(self.dwconv.bias)
 
-        # Lightweight resolution-invariant row/col summary projections
-        self.row_proj = nn.Linear(dim, dim, bias=False)
-        self.col_proj = nn.Linear(dim, dim, bias=False)
-        nn.init.normal_(self.row_proj.weight, std=0.02)
-        nn.init.normal_(self.col_proj.weight, std=0.02)
+        if use_axial_attn:
+            self.axial_attn: BottleneckAxialRoPEAttention | None = BottleneckAxialRoPEAttention(
+                dim=dim,
+                attn_dim=attn_dim,
+                num_heads=attn_heads,
+            )
+            self.row_proj: nn.Linear | None = None
+            self.col_proj: nn.Linear | None = None
+        else:
+            # Lightweight resolution-invariant row/col summary projections
+            self.axial_attn = None
+            self.row_proj = nn.Linear(dim, dim, bias=False)
+            self.col_proj = nn.Linear(dim, dim, bias=False)
+            nn.init.normal_(self.row_proj.weight, std=0.02)
+            nn.init.normal_(self.col_proj.weight, std=0.02)
 
         self.norm_channel = RMSNorm(dim)
         self.channel_mlp = nn.Sequential(
@@ -60,9 +171,12 @@ class SpatialConvBlock(nn.Module):
         # x: [B, H, W, D]
         h = self.norm_spatial(x)
         h_dw = self.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        h_row = self.row_proj(h.mean(dim=2, keepdim=True))
-        h_col = self.col_proj(h.mean(dim=1, keepdim=True))
-        x = x + h_dw + h_row + h_col
+        if self.axial_attn is not None:
+            h_global = self.axial_attn(h)
+        else:
+            assert self.row_proj is not None and self.col_proj is not None
+            h_global = self.row_proj(h.mean(dim=2, keepdim=True)) + self.col_proj(h.mean(dim=1, keepdim=True))
+        x = x + h_dw + h_global
         x = x + self.channel_mlp(self.norm_channel(x))
         return x
 
@@ -70,7 +184,9 @@ class SpatialConvBlock(nn.Module):
 class ResolutionInvariantNet(nn.Module):
     def __init__(self, dim: int, depth: int = 2) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([SpatialConvBlock(dim=dim) for _ in range(depth)])
+        self.blocks = nn.ModuleList(
+            [SpatialConvBlock(dim=dim, use_axial_attn=(idx == depth - 1)) for idx in range(depth)]
+        )
         self.final_norm = RMSNorm(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
