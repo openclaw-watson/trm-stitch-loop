@@ -64,15 +64,18 @@ def train_model(
     seq_len = grid_h * grid_w
 
     # Lightweight fresh ring buffer of detached end-of-horizon latent states.
-    # Small capacity keeps replayed states on-policy (1-2 optimizer steps old)
-    # and warmup ensures early training sees 100% fresh puzzles before stabilizing
-    # post-horizon steps 7..12 without unrolling long backward graphs.
+    # Small capacity keeps replayed states on-policy (1-2 optimizer steps old),
+    # warmup ensures early training sees 100% fresh puzzles, and gating on
+    # observed solving progress (exact_ema > 0) avoids wasting fresh batches
+    # before solving begins.
     replay_capacity = 64
     replay_max_per_batch = 4
     replay_warmup_progress = 0.45
     fp_weight = 0.20
     fp_unsolved_scale = 0.0
     halt_weight = 0.5
+    changed_weight_max = 5.0
+    changed_weight_anneal_start = 0.5
 
     replay_x = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
     replay_y = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
@@ -80,6 +83,8 @@ def train_model(
     replay_size = 0
     replay_ptr = 0
     replay_batches = 0
+    exact_ema = 0.0
+    last_changed_weight_scale = 1.0
 
     model_params = list(model.parameters())
     ema_params = [p.detach().clone() for p in model_params]
@@ -102,13 +107,37 @@ def train_model(
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
+            # Cosine-anneal inverse-sparsity changed-cell weighting toward 1.0 during late training
+            # so final logits remain calibrated for exact match.
+            if progress <= changed_weight_anneal_start:
+                changed_weight_scale = 1.0
+            else:
+                anneal_t = min(
+                    1.0,
+                    (progress - changed_weight_anneal_start) / max(1e-6, 1.0 - changed_weight_anneal_start),
+                )
+                changed_weight_scale = 0.5 * (1.0 + math.cos(math.pi * anneal_t))
+
             cur_bsz = bx.size(0)
             init_h: torch.Tensor | None = None
             is_replay: torch.Tensor | None = None
             n_rep = 0
 
-            if progress >= replay_warmup_progress and replay_size >= replay_max_per_batch and cur_bsz >= 8:
-                n_rep = min(replay_max_per_batch, cur_bsz // 4)
+            if exact_ema > 0.0:
+                effective_replay_max = min(
+                    replay_max_per_batch,
+                    max(1, int(math.ceil(replay_max_per_batch * min(1.0, exact_ema / 0.25)))),
+                )
+            else:
+                effective_replay_max = 0
+
+            if (
+                effective_replay_max > 0
+                and progress >= replay_warmup_progress
+                and replay_size >= effective_replay_max
+                and cur_bsz >= 8
+            ):
+                n_rep = min(effective_replay_max, cur_bsz // 4)
                 rep_idx = torch.randint(0, replay_size, (n_rep,), generator=batch_gen, device=device)
                 bx = bx.clone()
                 by = by.clone()
@@ -133,6 +162,8 @@ def train_model(
                 fp_unsolved_scale=fp_unsolved_scale,
                 halt_weight=halt_weight,
                 tail_start_step=3,
+                changed_weight_scale=changed_weight_scale,
+                changed_weight_max=changed_weight_max,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model_params, 1.0)
@@ -170,6 +201,8 @@ def train_model(
 
             last_loss = float(loss.item())
             last_exact = float(batch_meta["train_exact_batch"])
+            exact_ema = 0.9 * exact_ema + 0.1 * last_exact
+            last_changed_weight_scale = changed_weight_scale
             last_fp_loss = float(batch_meta["train_fp_loss"])
             last_halt_loss = float(batch_meta["train_halt_loss"])
 
@@ -184,6 +217,8 @@ def train_model(
         "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
+        "exact_ema_final": round(exact_ema, 4),
+        "final_changed_weight_scale": round(last_changed_weight_scale, 4),
         "final_fp_loss": round(last_fp_loss, 5),
         "final_halt_loss": round(last_halt_loss, 4),
         "replay_batches": replay_batches,

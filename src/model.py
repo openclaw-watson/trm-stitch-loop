@@ -190,8 +190,10 @@ class TinyRecursiveModel(nn.Module):
         fp_unsolved_scale: float = 0.0,
         halt_weight: float = 0.25,
         tail_start_step: int = 4,
+        changed_weight_scale: float = 0.0,
+        changed_weight_max: float = 5.0,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
-        """Deep supervision loss with fixed-point contraction and calibrated halt supervision.
+        """Deep supervision loss with gated fixed-point contraction, inverse-sparsity weighting, and halt supervision.
 
         Returns (loss, metrics_dict, final_detached_h).
         """
@@ -205,6 +207,22 @@ class TinyRecursiveModel(nn.Module):
             replay_mask = torch.zeros(B, dtype=torch.bool, device=x.device)
         else:
             replay_mask = is_replay.to(device=x.device, dtype=torch.bool)
+
+        # Data-driven changed-cell mask (targets != x) for inverse-sparsity CE weighting
+        # and gating fixed-point contraction away from unchanged cells on unsolved grids.
+        changed_mask = (targets != x).float()  # (B, L)
+        ce_cell_w: torch.Tensor | None = None
+        eff_changed_w = 1.0
+        if changed_weight_scale > 0.0 and changed_weight_max > 1.0:
+            clamped_scale = min(1.0, max(0.0, float(changed_weight_scale)))
+            changed_count = changed_mask.sum()
+            if changed_count > 0:
+                unchanged_count = float(changed_mask.numel()) - changed_count
+                raw_w = (unchanged_count / changed_count).clamp(1.0, float(changed_weight_max))
+                eff_w = 1.0 + clamped_scale * (raw_w - 1.0)
+                ce_cell_w = 1.0 + (eff_w - 1.0) * changed_mask
+                ce_cell_w = ce_cell_w / ce_cell_w.mean().clamp_min(1e-6)
+                eff_changed_w = float(eff_w.item())
 
         total_loss = torch.zeros((), device=x.device)
         total_fp = torch.zeros((), device=x.device)
@@ -220,10 +238,18 @@ class TinyRecursiveModel(nn.Module):
             # do not interfere with 2D spatial reasoning representations in self.net.
             halt_logit = self.halt_head(h_next.detach().mean(dim=(1, 2))).squeeze(-1)
 
-            ce_loss = F.cross_entropy(
-                flat_logits.reshape(-1, self.vocab_size),
-                targets.reshape(-1),
-            )
+            if ce_cell_w is not None:
+                ce_per_cell = F.cross_entropy(
+                    flat_logits.reshape(-1, self.vocab_size),
+                    targets.reshape(-1),
+                    reduction="none",
+                ).reshape(B, grid_h * grid_w)
+                ce_loss = (ce_per_cell * ce_cell_w).mean()
+            else:
+                ce_loss = F.cross_entropy(
+                    flat_logits.reshape(-1, self.vocab_size),
+                    targets.reshape(-1),
+                )
 
             with torch.no_grad():
                 preds = flat_logits.argmax(dim=-1)
@@ -241,13 +267,12 @@ class TinyRecursiveModel(nn.Module):
             total_halt = total_halt + halt_loss.detach()
 
             # Fixed-point contraction regularization: penalize candidate update drift ||h_cand - h||^2
-            # on already-correct cells during tail/replayed steps (and on fully solved grids),
-            # anchoring solved regions into attracting fixed points while leaving incorrect cells
-            # free to continue propagating information.
+            # only on fully solved grids or on already-correct changed cells during tail/replayed steps.
+            # Unchanged cells on unsolved grids are never contracted so spatial signals can propagate.
             if fp_weight > 0.0:
                 cell_drift = (h_cand - h_prev).pow(2).mean(dim=-1).reshape(B, grid_h * grid_w)
                 tail_mask = is_tail.float().unsqueeze(1)  # (B, 1)
-                fp_cell_w = torch.maximum(exact_ok.unsqueeze(1), cell_ok * tail_mask)
+                fp_cell_w = torch.maximum(exact_ok.unsqueeze(1), cell_ok * changed_mask * tail_mask)
                 if fp_unsolved_scale > 0.0:
                     fp_cell_w = torch.maximum(fp_cell_w, fp_unsolved_scale * replay_mask.float().unsqueeze(1))
                 fp_loss = (fp_cell_w * cell_drift).mean()
@@ -265,6 +290,7 @@ class TinyRecursiveModel(nn.Module):
             "train_exact_batch": exact_acc,
             "train_fp_loss": float((total_fp / steps).item()),
             "train_halt_loss": float((total_halt / steps).item()),
+            "changed_cell_weight": eff_changed_w,
         }
         return total_loss / steps, meta, h
 
