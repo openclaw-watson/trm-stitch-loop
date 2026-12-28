@@ -18,18 +18,22 @@ def predict_batch(
     grid_h: int,
     grid_w: int,
     batch_size: int = 64,
+    latent_delta_threshold: float | None = 0.003,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
-    # Scale max_steps mildly with grid perimeter for OOD size extrapolation
-    max_steps = max(12, min(24, grid_h + grid_w))
+    # Scale max_steps with grid perimeter for deeper OOD propagation headroom
+    max_steps = max(12, min(40, int(1.5 * (grid_h + grid_w))))
     min_steps = 3
     patience = 2
 
     early_halt_total = 0.0
     halt_head_total = 0.0
     conf_total = 0.0
+    latent_gate_trigger_total = 0.0
+    latent_gate_block_total = 0.0
+    exit_latent_delta_sum = 0.0
 
     for i in range(0, x.size(0), batch_size):
         bx = x[i : i + batch_size]
@@ -40,6 +44,7 @@ def predict_batch(
             max_steps=max_steps,
             min_steps=min_steps,
             patience=patience,
+            latent_delta_threshold=latent_delta_threshold,
             return_stats=True,
         )
         preds_all.append(preds)
@@ -47,6 +52,9 @@ def predict_batch(
         early_halt_total += stats["early_halt_count"]
         halt_head_total += stats["halt_head_trigger_count"]
         conf_total += stats["conf_trigger_count"]
+        latent_gate_trigger_total += stats["latent_gate_trigger_count"]
+        latent_gate_block_total += stats["latent_gate_block_count"]
+        exit_latent_delta_sum += stats["sum_exit_latent_delta"]
 
     n_total = max(1, x.size(0))
     preds_cat = torch.cat(preds_all, dim=0) if preds_all else torch.empty_like(x)
@@ -57,8 +65,13 @@ def predict_batch(
         "stability_patience": patience,
         "min_steps": min_steps,
         "max_steps": max_steps,
+        "latent_delta_threshold": latent_delta_threshold,
         "early_halt_rate": round(early_halt_total / n_total, 4),
         "halt_head_trigger_rate": round(halt_head_total / n_total, 4),
         "conf_trigger_rate": round(conf_total / n_total, 4),
+        "latent_gate_trigger_count": int(latent_gate_trigger_total),
+        "latent_gate_trigger_rate": round(latent_gate_trigger_total / n_total, 4),
+        "latent_gate_block_count": int(latent_gate_block_total),
+        "mean_exit_latent_delta": round(exit_latent_delta_sum / n_total, 6) if x.size(0) > 0 else 0.0,
     }
     return preds_cat, meta

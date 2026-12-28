@@ -298,17 +298,21 @@ class TinyRecursiveModel(nn.Module):
         halt_threshold: float | None = None,
         stability_patience: int = 2,
         conf_threshold: float | None = None,
+        latent_delta_threshold: float | None = None,
         return_stats: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-        """Resolution-invariant iterative refinement with stability halting and active-item compaction."""
+        """Resolution-invariant iterative refinement with latent-gated stability halting and active-item compaction."""
         effective_patience = stability_patience if patience is None else patience
         if patience is not None and patience < 1:
             raise ValueError(f"Expected patience >= 1, got {patience}")
+        if latent_delta_threshold is not None and latent_delta_threshold < 0.0:
+            raise ValueError(f"Expected latent_delta_threshold >= 0, got {latent_delta_threshold}")
 
         B = x.size(0)
         device = x.device
         final_preds = torch.zeros_like(x)
         exit_steps = torch.full((B,), max_steps, dtype=torch.long, device=device)
+        exit_latent_delta = torch.zeros(B, dtype=torch.float32, device=device)
 
         if B == 0:
             if return_stats:
@@ -316,6 +320,10 @@ class TinyRecursiveModel(nn.Module):
                     "early_halt_count": 0.0,
                     "halt_head_trigger_count": 0.0,
                     "conf_trigger_count": 0.0,
+                    "latent_gate_trigger_count": 0.0,
+                    "latent_gate_block_count": 0.0,
+                    "mean_exit_latent_delta": 0.0,
+                    "sum_exit_latent_delta": 0.0,
                 }
             return final_preds, exit_steps
 
@@ -323,16 +331,25 @@ class TinyRecursiveModel(nn.Module):
         x_emb = self.token_emb(x_2d)
         h = self.init_state(B, grid_h, grid_w, device)
         active_idx = torch.arange(B, device=device)
+        active_x = x
         prev_preds: torch.Tensor | None = None
         stable_count = torch.zeros(B, dtype=torch.long, device=device)
+        fast_dim = self.dim - self.slow_dim
 
         early_halt_count = 0
         halt_head_trigger_count = 0
         conf_trigger_count = 0
+        latent_gate_trigger_count = 0
+        latent_gate_block_count = 0
         preds = final_preds
+        latent_delta = torch.zeros(B, dtype=torch.float32, device=device)
 
         for step in range(1, max_steps + 1):
+            h_prev = h
             h, logits, halt_logit = self.forward_step(x_emb, h)
+            delta = (h - h_prev)[..., :fast_dim] if fast_dim > 0 else (h - h_prev)
+            latent_delta = delta.abs().mean(dim=(1, 2, 3)).to(dtype=torch.float32)
+
             flat_logits = logits.reshape(active_idx.size(0), grid_h * grid_w, self.vocab_size)
             preds = flat_logits.argmax(dim=-1)
 
@@ -362,26 +379,39 @@ class TinyRecursiveModel(nn.Module):
                         else:
                             conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
 
-                        newly_halted = is_stable & (halt_gate | conf_gate)
+                        pre_latent_halted = is_stable & (halt_gate | conf_gate)
                     else:
                         halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
                         conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
-                        newly_halted = is_stable
+                        pre_latent_halted = is_stable
+
+                    if latent_delta_threshold is not None:
+                        latent_converged = latent_delta <= latent_delta_threshold
+                        is_identity = (preds == active_x).all(dim=1)
+                        identity_blocked = is_identity & (~latent_converged)
+                        newly_halted = pre_latent_halted & latent_converged & (~identity_blocked)
+                        latent_gate_block_count += int((pre_latent_halted & (~latent_converged)).sum().item())
+                    else:
+                        latent_converged = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                        newly_halted = pre_latent_halted
 
                     if newly_halted.any():
                         halted_global = active_idx[newly_halted]
                         final_preds[halted_global] = preds[newly_halted]
                         exit_steps[halted_global] = step
+                        exit_latent_delta[halted_global] = latent_delta[newly_halted]
 
                         early_halt_count += int(newly_halted.sum().item())
                         halt_head_trigger_count += int((newly_halted & halt_gate).sum().item())
                         conf_trigger_count += int((newly_halted & conf_gate).sum().item())
+                        latent_gate_trigger_count += int((newly_halted & latent_converged).sum().item())
 
                         keep = ~newly_halted
                         if not keep.any():
                             active_idx = active_idx[keep]
                             break
                         active_idx = active_idx[keep]
+                        active_x = active_x[keep]
                         x_emb = x_emb[keep]
                         h = h[keep]
                         prev_preds = prev_preds[keep]
@@ -389,12 +419,18 @@ class TinyRecursiveModel(nn.Module):
 
         if active_idx.numel() > 0:
             final_preds[active_idx] = preds
+            exit_latent_delta[active_idx] = latent_delta
 
         if return_stats:
+            sum_exit_delta = float(exit_latent_delta.sum().item())
             stats = {
                 "early_halt_count": float(early_halt_count),
                 "halt_head_trigger_count": float(halt_head_trigger_count),
                 "conf_trigger_count": float(conf_trigger_count),
+                "latent_gate_trigger_count": float(latent_gate_trigger_count),
+                "latent_gate_block_count": float(latent_gate_block_count),
+                "mean_exit_latent_delta": sum_exit_delta / float(B),
+                "sum_exit_latent_delta": sum_exit_delta,
             }
             return final_preds, exit_steps, stats
         return final_preds, exit_steps
