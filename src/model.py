@@ -62,6 +62,10 @@ class SpatialConvBlock(nn.Module):
         h_dw = self.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         h_row = self.row_proj(h.mean(dim=2, keepdim=True))
         h_col = self.col_proj(h.mean(dim=1, keepdim=True))
+        if not self.training:
+            x = h_dw.add_(x).add_(h_row).add_(h_col)
+            x.add_(self.channel_mlp(self.norm_channel(x)))
+            return x
         x = x + h_dw + h_row + h_col
         x = x + self.channel_mlp(self.norm_channel(x))
         return x
@@ -158,7 +162,10 @@ class TinyRecursiveModel(nn.Module):
         """Run one STRM single-state EMA update and return (h_next, h_cand)."""
         alpha = self._sample_alpha(x_emb)
         h_cand = self.net(x_emb + h)
-        h_next = (1.0 - alpha) * h + alpha * h_cand
+        if not self.training:
+            h_next = torch.lerp(h, h_cand, alpha)
+        else:
+            h_next = (1.0 - alpha) * h + alpha * h_cand
         return h_next, h_cand
 
     def strm_step(self, x_emb: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -331,8 +338,20 @@ class TinyRecursiveModel(nn.Module):
         conf_trigger_count = 0
         preds = final_preds
 
+        has_custom_forward_step = type(self).forward_step is not TinyRecursiveModel.forward_step
+        can_early_halt = min_steps < max_steps
+        pred_start_step = (min_steps - effective_patience) if can_early_halt else max_steps
+
         for step in range(1, max_steps + 1):
-            h, logits, halt_logit = self.forward_step(x_emb, h)
+            if has_custom_forward_step:
+                h, logits, halt_logit = self.forward_step(x_emb, h)
+            else:
+                h = self.strm_step(x_emb, h)
+                if step < pred_start_step and step < max_steps:
+                    continue
+                logits = self.out_head(self._slow_channels(h))
+                halt_logit = None
+
             flat_logits = logits.reshape(active_idx.size(0), grid_h * grid_w, self.vocab_size)
             preds = flat_logits.argmax(dim=-1)
 
@@ -349,23 +368,23 @@ class TinyRecursiveModel(nn.Module):
 
                 if is_stable.any():
                     use_gate = (halt_threshold is not None) or (conf_threshold is not None)
+                    halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                    conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
                     if use_gate:
                         if halt_threshold is not None:
-                            halt_gate = torch.sigmoid(halt_logit) >= halt_threshold
-                        else:
-                            halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                            if halt_logit is None:
+                                stable_halt_logit = self.halt_head(h[is_stable].mean(dim=(1, 2))).squeeze(-1)
+                            else:
+                                stable_halt_logit = halt_logit[is_stable]
+                            halt_gate[is_stable] = torch.sigmoid(stable_halt_logit) >= halt_threshold
 
                         if conf_threshold is not None:
-                            probs = F.softmax(flat_logits, dim=-1)
+                            probs = F.softmax(flat_logits[is_stable], dim=-1)
                             min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
-                            conf_gate = min_cell_conf >= conf_threshold
-                        else:
-                            conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                            conf_gate[is_stable] = min_cell_conf >= conf_threshold
 
                         newly_halted = is_stable & (halt_gate | conf_gate)
                     else:
-                        halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
-                        conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
                         newly_halted = is_stable
 
                     if newly_halted.any():
