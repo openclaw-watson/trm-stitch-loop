@@ -85,7 +85,7 @@ class TinyRecursiveModel(nn.Module):
     def __init__(
         self,
         vocab_size: int,
-        dim: int = 128,
+        dim: int = 96,
         depth: int = 2,
         n_sup_steps: int = 6,
         ema_alpha_min: float = 0.05,

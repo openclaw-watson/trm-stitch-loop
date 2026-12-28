@@ -34,7 +34,7 @@ def train_model(
 
     model = TinyRecursiveModel(
         vocab_size=vocab_size,
-        dim=128,
+        dim=96,
         depth=2,
         n_sup_steps=6,
         ema_alpha_min=0.05,
