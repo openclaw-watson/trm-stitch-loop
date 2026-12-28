@@ -467,6 +467,9 @@ class TinyRecursiveModel(nn.Module):
         halt_head_trigger_count = 0
         conf_trigger_count = 0
         preds = final_preds
+        track_best_conf = conf_threshold is not None
+        best_min_conf = torch.full((B,), -1.0, device=device) if track_best_conf else None
+        best_preds = torch.zeros_like(x) if track_best_conf else None
 
         for step in range(1, max_steps + 1):
             h, logits, halt_logit = self.forward_step(x_emb, h)
@@ -477,6 +480,15 @@ class TinyRecursiveModel(nn.Module):
                 same = (preds == prev_preds).all(dim=1)
                 stable_count = torch.where(same, stable_count + 1, torch.zeros_like(stable_count))
             prev_preds = preds
+
+            min_cell_conf: torch.Tensor | None = None
+            if track_best_conf and step >= min_steps:
+                probs = F.softmax(flat_logits, dim=-1)
+                min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
+                assert best_min_conf is not None and best_preds is not None
+                better = min_cell_conf > best_min_conf
+                best_min_conf = torch.where(better, min_cell_conf, best_min_conf)
+                best_preds = torch.where(better.unsqueeze(1), preds, best_preds)
 
             if step >= min_steps and step < max_steps:
                 if effective_patience > 0:
@@ -493,8 +505,9 @@ class TinyRecursiveModel(nn.Module):
                             halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
 
                         if conf_threshold is not None:
-                            probs = F.softmax(flat_logits, dim=-1)
-                            min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
+                            if min_cell_conf is None:
+                                probs = F.softmax(flat_logits, dim=-1)
+                                min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
                             conf_gate = min_cell_conf >= conf_threshold
                         else:
                             conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
@@ -523,9 +536,15 @@ class TinyRecursiveModel(nn.Module):
                         h = h[keep]
                         prev_preds = prev_preds[keep]
                         stable_count = stable_count[keep]
+                        if best_min_conf is not None and best_preds is not None:
+                            best_min_conf = best_min_conf[keep]
+                            best_preds = best_preds[keep]
 
         if active_idx.numel() > 0:
-            final_preds[active_idx] = preds
+            if best_preds is not None and max_steps >= min_steps:
+                final_preds[active_idx] = best_preds
+            else:
+                final_preds[active_idx] = preds
 
         if return_stats:
             stats = {

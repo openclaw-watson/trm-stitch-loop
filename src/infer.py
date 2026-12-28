@@ -22,10 +22,12 @@ def predict_batch(
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
-    # Scale max_steps mildly with grid perimeter for OOD size extrapolation
+    # Scale recursion horizon and minimum steps mildly with grid perimeter for OOD size extrapolation
     max_steps = max(12, min(24, grid_h + grid_w))
-    min_steps = 3
+    min_steps = max(3, (grid_h + grid_w) // 4)
     patience = 2
+    halt_threshold = 0.85
+    conf_threshold = 0.55
 
     early_halt_total = 0.0
     halt_head_total = 0.0
@@ -40,6 +42,8 @@ def predict_batch(
             max_steps=max_steps,
             min_steps=min_steps,
             patience=patience,
+            halt_threshold=halt_threshold,
+            conf_threshold=conf_threshold,
             return_stats=True,
         )
         preds_all.append(preds)
@@ -57,6 +61,8 @@ def predict_batch(
         "stability_patience": patience,
         "min_steps": min_steps,
         "max_steps": max_steps,
+        "halt_threshold": halt_threshold,
+        "conf_threshold": conf_threshold,
         "early_halt_rate": round(early_halt_total / n_total, 4),
         "halt_head_trigger_rate": round(halt_head_total / n_total, 4),
         "conf_trigger_rate": round(conf_total / n_total, 4),

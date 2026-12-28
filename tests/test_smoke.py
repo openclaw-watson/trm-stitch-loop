@@ -137,3 +137,59 @@ def test_rope_axial_attention_caches_frequencies_dynamically() -> None:
     assert all("cis" not in k for k in attn.state_dict().keys())
 
 
+def test_predict_batch_perimeter_min_steps_and_peak_conf_fallback() -> None:
+    torch = pytest.importorskip("torch")
+    from src.infer import predict_batch
+    from src.model import TinyRecursiveModel
+
+    model = TinyRecursiveModel(vocab_size=6, dim=32, depth=1)
+    model.eval()
+    for gh, gw, expected_min in [(4, 4, 3), (8, 8, 4), (9, 9, 4), (15, 15, 7)]:
+        x = torch.randint(0, 6, (2, gh * gw))
+        preds, meta = predict_batch(model, x, grid_h=gh, grid_w=gw, batch_size=2)
+        assert preds.shape == (2, gh * gw)
+        assert meta["min_steps"] == expected_min
+        assert meta["conf_threshold"] == pytest.approx(0.55)
+        assert meta["halt_threshold"] == pytest.approx(0.85)
+
+    class PeakConfModel(TinyRecursiveModel):
+        """Emits a high-confidence peak at step 4 then drifts to low confidence later."""
+
+        def __init__(self) -> None:
+            super().__init__(vocab_size=4, dim=16, depth=1)
+            self._step = 0
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            self._step += 1
+            bsz, gh, gw, _ = x_emb.shape
+            logits = torch.zeros(bsz, gh, gw, self.vocab_size, device=x_emb.device)
+            if self._step == 4:
+                # Peak min_cell_conf (~0.52, below 0.55 gate so it continues to max_steps)
+                logits[..., 2] = 1.18
+            else:
+                # Lower confidence drifted prediction
+                logits[..., 1] = 0.20
+            halt_logit = torch.full((bsz,), -10.0, device=x_emb.device)
+            return h.detach(), logits, halt_logit
+
+    peak_model = PeakConfModel()
+    peak_model.eval()
+    x_small = torch.zeros(2, 16, dtype=torch.long)
+    preds, exits = peak_model.predict(
+        x_small,
+        grid_h=4,
+        grid_w=4,
+        max_steps=6,
+        min_steps=3,
+        patience=2,
+        conf_threshold=0.55,
+    )
+    assert exits.tolist() == [6, 6]
+    assert torch.all(preds == 2)
+
+
+
