@@ -22,10 +22,12 @@ def predict_batch(
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
-    # Scale max_steps mildly with grid perimeter for OOD size extrapolation
-    max_steps = max(12, min(24, grid_h + grid_w))
+    # Scale max_steps with grid perimeter for slow-channel convergence and OOD size extrapolation
+    max_steps = max(36, min(48, 2 * (grid_h + grid_w)))
     min_steps = 3
     patience = 2
+    conf_threshold = 0.70
+    fallback_patience = 6
 
     early_halt_total = 0.0
     halt_head_total = 0.0
@@ -40,6 +42,8 @@ def predict_batch(
             max_steps=max_steps,
             min_steps=min_steps,
             patience=patience,
+            conf_threshold=conf_threshold,
+            fallback_patience=fallback_patience,
             return_stats=True,
         )
         preds_all.append(preds)
@@ -55,6 +59,8 @@ def predict_batch(
         "mean_exit_steps": round(exits_cat.float().mean().item(), 2) if exits_cat.numel() > 0 else 0.0,
         "patience": patience,
         "stability_patience": patience,
+        "fallback_patience": fallback_patience,
+        "conf_threshold": conf_threshold,
         "min_steps": min_steps,
         "max_steps": max_steps,
         "early_halt_rate": round(early_halt_total / n_total, 4),

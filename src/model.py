@@ -298,12 +298,15 @@ class TinyRecursiveModel(nn.Module):
         halt_threshold: float | None = None,
         stability_patience: int = 2,
         conf_threshold: float | None = None,
+        fallback_patience: int | None = 6,
         return_stats: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         """Resolution-invariant iterative refinement with stability halting and active-item compaction."""
         effective_patience = stability_patience if patience is None else patience
         if patience is not None and patience < 1:
             raise ValueError(f"Expected patience >= 1, got {patience}")
+        if fallback_patience is not None and fallback_patience < 1:
+            raise ValueError(f"Expected fallback_patience >= 1, got {fallback_patience}")
 
         B = x.size(0)
         device = x.device
@@ -342,31 +345,35 @@ class TinyRecursiveModel(nn.Module):
             prev_preds = preds
 
             if step >= min_steps and step < max_steps:
+                n_active = active_idx.size(0)
                 if effective_patience > 0:
                     is_stable = stable_count >= effective_patience
                 else:
-                    is_stable = torch.ones(active_idx.size(0), dtype=torch.bool, device=device)
+                    is_stable = torch.ones(n_active, dtype=torch.bool, device=device)
 
-                if is_stable.any():
+                if fallback_patience is not None:
+                    fallback_gate = stable_count >= fallback_patience
+                else:
+                    fallback_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
+
+                if is_stable.any() or fallback_gate.any():
                     use_gate = (halt_threshold is not None) or (conf_threshold is not None)
+                    halt_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
+                    conf_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
                     if use_gate:
-                        if halt_threshold is not None:
-                            halt_gate = torch.sigmoid(halt_logit) >= halt_threshold
-                        else:
-                            halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                        if is_stable.any():
+                            if halt_threshold is not None:
+                                halt_gate[is_stable] = torch.sigmoid(halt_logit[is_stable]) >= halt_threshold
 
-                        if conf_threshold is not None:
-                            probs = F.softmax(flat_logits, dim=-1)
-                            min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
-                            conf_gate = min_cell_conf >= conf_threshold
-                        else:
-                            conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                            if conf_threshold is not None:
+                                stable_logits = flat_logits[is_stable]
+                                probs = F.softmax(stable_logits, dim=-1)
+                                min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
+                                conf_gate[is_stable] = min_cell_conf >= conf_threshold
 
-                        newly_halted = is_stable & (halt_gate | conf_gate)
+                        newly_halted = (is_stable & (halt_gate | conf_gate)) | fallback_gate
                     else:
-                        halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
-                        conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
-                        newly_halted = is_stable
+                        newly_halted = is_stable | fallback_gate
 
                     if newly_halted.any():
                         halted_global = active_idx[newly_halted]
