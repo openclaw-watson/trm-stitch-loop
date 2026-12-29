@@ -538,4 +538,199 @@ def test_peak_confidence_drift_guard() -> None:
     assert softmax_calls == 7
 
 
+def test_compute_active_slot_cap_element_budget_scaling() -> None:
+    from src.infer import compute_active_slot_cap
+
+    # dim=128: 1_048_576 // (H * W * 128) == 8192 // (H * W)
+    assert compute_active_slot_cap(15, 15, dim=128) == 36
+    assert compute_active_slot_cap(9, 9, dim=128) == 101
+    assert compute_active_slot_cap(8, 8, dim=128) == 128
+
+    # dim=96: scales automatically with 1 / (H * W * dim)
+    assert compute_active_slot_cap(15, 15, dim=96) == 48
+    assert compute_active_slot_cap(9, 9, dim=96) == 134
+    assert compute_active_slot_cap(8, 8, dim=96) == 170
+    assert compute_active_slot_cap(15, 15, dim=96) > compute_active_slot_cap(15, 15, dim=128)
+    assert compute_active_slot_cap(8, 8, dim=96) > compute_active_slot_cap(9, 9, dim=96) > compute_active_slot_cap(15, 15, dim=96)
+
+    # Clamped within [16, 256] for extreme grid sizes
+    assert compute_active_slot_cap(1, 1, dim=16) == 256
+    assert compute_active_slot_cap(4, 4, dim=64) == 256
+    assert compute_active_slot_cap(64, 64, dim=128) == 16
+
+
+def test_predict_batch_bit_identical_across_grids_empty_and_explicit_cap() -> None:
+    torch = pytest.importorskip("torch")
+    from src.infer import predict_batch
+    from src.model import TinyRecursiveModel
+
+    torch.manual_seed(123)
+    model = TinyRecursiveModel(vocab_size=10, dim=96, depth=2)
+    model.eval()
+
+    # Empty batch handling
+    x_empty = torch.empty((0, 64), dtype=torch.long)
+    preds_empty, meta_empty = predict_batch(model, x_empty, grid_h=8, grid_w=8)
+    assert preds_empty.shape == (0, 64)
+    assert meta_empty["mean_exit_steps"] == 0.0
+    assert meta_empty["early_halt_rate"] == 0.0
+    assert meta_empty["halt_head_trigger_rate"] == 0.0
+    assert meta_empty["conf_trigger_rate"] == 0.0
+    assert meta_empty["peak_restore_rate"] == 0.0
+    assert meta_empty["max_steps"] == 36
+
+    with pytest.raises(ValueError, match="batch_size"):
+        predict_batch(model, x_empty, grid_h=8, grid_w=8, batch_size=0)
+
+    # Bit-identical predictions and exit metadata vs model.predict across 8x8, 9x9, and 15x15
+    for grid_h, grid_w, n_items, explicit_cap in (
+        (8, 8, 12, 5),
+        (9, 9, 10, 4),
+        (15, 15, 8, 3),
+    ):
+        x = torch.randint(0, 10, (n_items, grid_h * grid_w))
+        max_steps = 36 if grid_h * grid_w <= 100 else 24
+
+        ref_preds, ref_exits, ref_stats = model.predict(
+            x,
+            grid_h=grid_h,
+            grid_w=grid_w,
+            max_steps=max_steps,
+            min_steps=3,
+            patience=2,
+            conf_threshold=0.70,
+            fallback_patience=6,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+        ref_meta = {
+            "mean_exit_steps": round(ref_exits.float().mean().item(), 2),
+            "patience": 2,
+            "stability_patience": 2,
+            "fallback_patience": 6,
+            "conf_threshold": 0.70,
+            "track_peak_conf": True,
+            "min_steps": 3,
+            "max_steps": max_steps,
+            "early_halt_rate": round(ref_stats["early_halt_count"] / n_items, 4),
+            "halt_head_trigger_rate": round(ref_stats["halt_head_trigger_count"] / n_items, 4),
+            "conf_trigger_rate": round(ref_stats["conf_trigger_count"] / n_items, 4),
+            "peak_restore_rate": round(ref_stats["peak_restore_count"] / n_items, 4),
+        }
+
+        for cap in (None, explicit_cap):
+            preds, meta = predict_batch(model, x, grid_h=grid_h, grid_w=grid_w, batch_size=cap)
+            assert torch.equal(preds, ref_preds), f"Mismatch for {(grid_h, grid_w)} cap={cap}"
+            assert meta == ref_meta, f"Meta mismatch for {(grid_h, grid_w)} cap={cap}: {meta} != {ref_meta}"
+
+
+def test_predict_batch_continuous_refill_heterogeneous_halt_steps() -> None:
+    torch = pytest.importorskip("torch")
+    from src.infer import predict_batch
+    from src.model import TinyRecursiveModel
+
+    class PerPuzzleScheduleModel(TinyRecursiveModel):
+        """Encodes puzzle ID in x[:, 0] and tracks per-slot step count in h[..., 0] so
+        both model.predict and continuous refilling execute identical per-puzzle trajectories."""
+
+        def __init__(self, schedules: list[tuple[int, int | None, int | None]], vocab_size: int = 8) -> None:
+            # schedules[pid] = (stabilize_at, high_conf_at, peak_step)
+            super().__init__(vocab_size=vocab_size, dim=16, depth=1)
+            self._schedules = schedules
+            self.active_batch_sizes: list[int] = []
+
+        def init_state(self, batch_size: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
+            return torch.zeros(batch_size, grid_h, grid_w, self.dim, device=device)
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            bsz, grid_h, grid_w, _ = x_emb.shape
+            self.active_batch_sizes.append(bsz)
+            h_next = h.clone()
+            h_next[:, :, :, 0] = h_next[:, :, :, 0] + 1.0
+            steps = h_next[:, 0, 0, 0].long().tolist()
+
+            # Recover puzzle ID from nearest embedding row of cell (0, 0)
+            emb_table = self.token_emb.weight  # [V, D]
+            pids = (x_emb[:, 0, 0, :].unsqueeze(1) - emb_table.unsqueeze(0)).abs().sum(dim=-1).argmin(dim=-1).tolist()
+
+            logits = torch.zeros(bsz, grid_h, grid_w, self.vocab_size, device=x_emb.device)
+            for row, (pid, step) in enumerate(zip(pids, steps)):
+                stabilize_at, high_conf_at, peak_step = self._schedules[pid]
+                if peak_step is not None and step == peak_step:
+                    tok, amp = 7, 2.5
+                elif step < stabilize_at:
+                    tok, amp = (step % 3) + 1, 0.3
+                else:
+                    tok = (pid % 4) + 2
+                    is_high = high_conf_at is not None and step >= high_conf_at
+                    amp = 5.0 if is_high else 0.4
+                logits[row, :, :, tok] = amp
+
+            halt_logit = torch.full((bsz,), -10.0, device=x_emb.device)
+            return h_next.detach(), logits, halt_logit
+
+    # 6 heterogeneous puzzles covering:
+    # - pid 0: fast confident exit at step 3
+    # - pid 1: delayed confident exit at step 6
+    # - pid 2: fallback exit at step 10 with peak-confidence restore from step 3
+    # - pid 3: timeout at max_steps=36 with peak-confidence restore from step 5
+    # - pid 4: fast confident exit at step 3 (refilled into pid 0's slot)
+    # - pid 5: fallback exit at step 8 without earlier higher peak (refilled into second freed slot)
+    schedules: list[tuple[int, int | None, int | None]] = [
+        (1, 1, None),
+        (1, 6, None),
+        (4, None, 3),
+        (99, None, 5),
+        (1, 1, None),
+        (2, None, None),
+    ]
+    model = PerPuzzleScheduleModel(schedules=schedules, vocab_size=8)
+    model.eval()
+
+    x = torch.arange(len(schedules), dtype=torch.long).unsqueeze(1).repeat(1, 16)
+
+    ref_preds, ref_exits, ref_stats = model.predict(
+        x,
+        grid_h=4,
+        grid_w=4,
+        max_steps=36,
+        min_steps=3,
+        patience=2,
+        conf_threshold=0.70,
+        fallback_patience=6,
+        track_peak_conf=True,
+        return_stats=True,
+    )
+    ref_meta = {
+        "mean_exit_steps": round(ref_exits.float().mean().item(), 2),
+        "patience": 2,
+        "stability_patience": 2,
+        "fallback_patience": 6,
+        "conf_threshold": 0.70,
+        "track_peak_conf": True,
+        "min_steps": 3,
+        "max_steps": 36,
+        "early_halt_rate": round(ref_stats["early_halt_count"] / len(schedules), 4),
+        "halt_head_trigger_rate": round(ref_stats["halt_head_trigger_count"] / len(schedules), 4),
+        "conf_trigger_rate": round(ref_stats["conf_trigger_count"] / len(schedules), 4),
+        "peak_restore_rate": round(ref_stats["peak_restore_count"] / len(schedules), 4),
+    }
+
+    model.active_batch_sizes.clear()
+    preds, meta = predict_batch(model, x, grid_h=4, grid_w=4, batch_size=3)
+
+    assert torch.equal(preds, ref_preds)
+    assert meta == ref_meta
+    # Active batch size must stay at cap=3 while queued puzzles remain (refilled in place),
+    # never exceed cap=3, and only compact once the queue is empty.
+    assert max(model.active_batch_sizes) == 3
+    assert model.active_batch_sizes[:6] == [3, 3, 3, 3, 3, 3]
+    assert model.active_batch_sizes[-1] == 1
+
+
+
 
