@@ -14,6 +14,40 @@ from src.data_gen import prepare_batch
 from src.model import TinyRecursiveModel
 
 
+def _compute_batch_size(grid_h: int, grid_w: int, target_tokens: int = 3600) -> int:
+    return max(16, min(32, target_tokens // max(1, grid_h * grid_w)))
+
+
+def _build_optimizer(
+    model: TinyRecursiveModel,
+    lr: float = 3e-3,
+    weight_decay: float = 0.05,
+) -> torch.optim.AdamW:
+    decay_params = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
+    no_decay_params = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
+    return torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
+        lr=lr,
+        betas=(0.9, 0.95),
+    )
+
+
+def _compute_lr(
+    progress: float,
+    lr_max: float = 3e-3,
+    lr_min: float = 3e-4,
+    warmup_frac: float = 0.05,
+) -> float:
+    p = min(1.0, max(0.0, progress))
+    if warmup_frac > 0.0 and p < warmup_frac:
+        return lr_min + (lr_max - lr_min) * (p / warmup_frac)
+    decay_progress = (p - warmup_frac) / max(1e-12, 1.0 - warmup_frac)
+    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * decay_progress))
+
+
 def train_model(
     train_x: torch.Tensor,
     train_y: torch.Tensor,
@@ -34,7 +68,7 @@ def train_model(
 
     model = TinyRecursiveModel(
         vocab_size=vocab_size,
-        dim=128,
+        dim=96,
         depth=2,
         n_sup_steps=6,
         ema_alpha_min=0.05,
@@ -42,18 +76,9 @@ def train_model(
         alpha_jitter_std=0.35,
     ).to(device)
 
-    decay_params = [p for n, p in model.named_parameters() if n != "log_alpha_c"]
-    no_decay_params = [p for n, p in model.named_parameters() if n == "log_alpha_c"]
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": 0.05},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
-        lr=3e-3,
-        betas=(0.9, 0.95),
-    )
+    optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
 
-    batch_size = 32
+    batch_size = _compute_batch_size(grid_h=grid_h, grid_w=grid_w, target_tokens=3600)
     n_samples = train_x.size(0)
     steps = 0
     epochs = 0
@@ -98,7 +123,7 @@ def train_model(
             bx, by = prepare_batch(bx, by, grid_h=grid_h, grid_w=grid_w, vocab_size=vocab_size, generator=batch_gen)
 
             progress = min(1.0, (time.perf_counter() - t_start) / max(1.0, train_budget_sec))
-            lr = 3e-4 + 0.5 * (3e-3 - 3e-4) * (1.0 + math.cos(math.pi * progress))
+            lr = _compute_lr(progress, lr_max=3e-3, lr_min=3e-4, warmup_frac=0.05)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
@@ -181,6 +206,8 @@ def train_model(
     meta = {
         "steps": steps,
         "epochs": epochs,
+        "dim": model.dim,
+        "batch_size": batch_size,
         "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
