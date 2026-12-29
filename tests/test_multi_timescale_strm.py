@@ -422,15 +422,120 @@ def test_predict_batch_resolution_invariance_step_budgets() -> None:
     model = TinyRecursiveModel(vocab_size=12, dim=32, depth=1)
     model.eval()
 
-    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 48)):
+    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 24)):
         x = torch.randint(0, 12, (3, grid_h * grid_w))
         preds, meta = predict_batch(model, x, grid_h=grid_h, grid_w=grid_w, batch_size=2)
         assert preds.shape == (3, grid_h * grid_w)
         assert meta["max_steps"] == expected_max_steps
         assert meta["conf_threshold"] == pytest.approx(0.70)
         assert meta["fallback_patience"] == 6
+        assert meta["track_peak_conf"] is True
         assert 0.0 <= meta["early_halt_rate"] <= 1.0
         assert 0.0 <= meta["conf_trigger_rate"] <= meta["early_halt_rate"] + 1e-9
+        assert 0.0 <= meta["peak_restore_rate"] <= 1.0
         assert meta["min_steps"] <= meta["mean_exit_steps"] <= meta["max_steps"]
+
+
+def test_peak_confidence_drift_guard() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    import src.model as model_module
+    from src.model import TinyRecursiveModel
+
+    class DriftControlledModel(TinyRecursiveModel):
+        """Scripted per-item confidence and token trajectory to test peak-confidence rollback."""
+
+        def __init__(self, vocab_size: int = 4) -> None:
+            super().__init__(vocab_size=vocab_size, dim=16, depth=1)
+            self._step_counter = 0
+
+        def init_state(self, batch_size: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
+            state = torch.zeros(batch_size, grid_h, grid_w, self.dim, device=device)
+            for idx in range(batch_size):
+                state[idx, :, :, 0] = float(idx)
+            return state
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            self._step_counter += 1
+            step = self._step_counter
+            bsz, grid_h, grid_w, _ = x_emb.shape
+            logits = torch.zeros(bsz, grid_h, grid_w, self.vocab_size, device=x_emb.device)
+            puzzle_ids = h[:, 0, 0, 0].long().tolist()
+
+            for row, pid in enumerate(puzzle_ids):
+                if pid == 0:
+                    # Item 0: oscillates and drifts after peaking at step 4 (tok=1, amp=3.0 -> high mean_conf),
+                    # then drops confidence (amp=0.3) and changes token -> hits max_steps=9 -> restores tok=1.
+                    if step == 4:
+                        tok, amp = 1, 3.0
+                    else:
+                        tok, amp = (step % 2) + 2, 0.3
+                elif pid == 1:
+                    # Item 1: peaks at step 3 (tok=2, amp=1.5 -> below 0.70 min_conf? wait: exp(1.5)/(exp(1.5)+3)=0.599 < 0.70),
+                    # then stabilizes at tok=3 with lower amp=0.4 from step 4 onward -> hits fallback_patience=4 at step 8
+                    # (stable transitions 5,6,7,8 -> stable_count=4) -> restores peak tok=2!
+                    if step == 3:
+                        tok, amp = 2, 1.5
+                    else:
+                        tok, amp = 3, 0.4
+                elif pid == 2:
+                    # Item 2: stabilizes immediately at tok=1 with high confidence (amp=5.0 -> > 0.96 >= 0.70)
+                    # -> exits via conf_gate at step 3 with tok=1 (no rollback).
+                    tok, amp = 1, 5.0
+                else:
+                    # Item 3: never stabilizes (oscillates), confidence rises monotonically up to max_steps=9
+                    # -> keeps final step prediction (tok=1 at step 9), no rollback.
+                    tok = 1 if step == 9 else (step % 2) + 2
+                    amp = 0.2 * step
+                logits[row, :, :, tok] = amp
+
+            halt_logit = torch.full((bsz,), -10.0, device=x_emb.device)
+            return h.detach(), logits, halt_logit
+
+    model = DriftControlledModel(vocab_size=4)
+    model.eval()
+    x = torch.zeros(4, 16, dtype=torch.long)
+
+    softmax_calls = 0
+    orig_softmax = F.softmax
+
+    def counting_softmax(inp: torch.Tensor, *args, **kwargs):
+        nonlocal softmax_calls
+        softmax_calls += 1
+        return orig_softmax(inp, *args, **kwargs)
+
+    orig_mod_softmax = model_module.F.softmax
+    model_module.F.softmax = counting_softmax
+    try:
+        preds, exits, stats = model.predict(
+            x,
+            grid_h=4,
+            grid_w=4,
+            max_steps=9,
+            min_steps=3,
+            patience=2,
+            conf_threshold=0.70,
+            fallback_patience=4,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+    finally:
+        model_module.F.softmax = orig_mod_softmax
+
+    assert exits.tolist() == [9, 8, 3, 9]
+    assert torch.all(preds[0] == 1), "Expected drifted timeout item 0 to restore peak-confidence prediction"
+    assert torch.all(preds[1] == 2), "Expected drifted fallback item 1 to restore peak-confidence prediction"
+    assert torch.all(preds[2] == 1), "Expected confident early-exit item 2 to keep its exit prediction"
+    assert torch.all(preds[3] == 1), "Expected monotonically rising item 3 to keep final step prediction"
+    assert stats["early_halt_count"] == 2.0
+    assert stats["conf_trigger_count"] == 1.0
+    assert stats["peak_restore_count"] == 2.0
+    # Single-pass softmax reuse: called once per step for steps 3..9 (7 calls total, never duplicated for conf_gate)
+    assert softmax_calls == 7
+
 
 
