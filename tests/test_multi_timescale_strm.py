@@ -141,11 +141,22 @@ def test_prediction_stability_early_exit() -> None:
     base_model.eval()
     preds_b, meta = predict_batch(base_model, x, grid_h=4, grid_w=4, batch_size=2)
     assert preds_b.shape == (3, 16)
-    for key in ("mean_exit_steps", "patience", "min_steps", "max_steps"):
+    for key in (
+        "mean_exit_steps",
+        "patience",
+        "fallback_patience",
+        "conf_threshold",
+        "min_steps",
+        "max_steps",
+        "early_halt_rate",
+        "conf_trigger_rate",
+    ):
         assert key in meta
     assert meta["patience"] == 2
+    assert meta["fallback_patience"] == 6
+    assert meta["conf_threshold"] == pytest.approx(0.70)
     assert meta["min_steps"] == 3
-    assert meta["max_steps"] == 12
+    assert meta["max_steps"] == 36
     assert meta["min_steps"] <= meta["mean_exit_steps"] <= meta["max_steps"]
 
 
@@ -268,4 +279,263 @@ def test_multi_timescale_fixed_point_replay_integration() -> None:
     assert exits.shape == (bsz,)
     for key in ("early_halt_count", "halt_head_trigger_count", "conf_trigger_count"):
         assert key in stats
+
+
+def test_confidence_gated_and_fallback_halting_with_compaction() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from src.model import TinyRecursiveModel
+
+    class ConfidenceControlledModel(TinyRecursiveModel):
+        """Per-item scripted stability and minimum-cell confidence schedule."""
+
+        def __init__(self, schedule: dict[int, tuple[int, int | None]], vocab_size: int = 4) -> None:
+            # schedule[pid] = (stabilize_at, high_conf_at)
+            # Before stabilize_at: token oscillates every step.
+            # From stabilize_at onward: token is fixed at (pid + 1) % vocab_size.
+            # Confidence is high (logit=5.0 -> softmax > 0.96) once step >= high_conf_at,
+            # else low (logit=0.5 -> softmax ~ 0.35 < 0.70).
+            super().__init__(vocab_size=vocab_size, dim=16, depth=1)
+            self._schedule = schedule
+            self._step_counter = 0
+            self.active_batch_sizes: list[int] = []
+
+        def init_state(self, batch_size: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
+            state = torch.zeros(batch_size, grid_h, grid_w, self.dim, device=device)
+            for idx in range(batch_size):
+                state[idx, :, :, 0] = float(idx)
+            return state
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            self._step_counter += 1
+            bsz, grid_h, grid_w, _ = x_emb.shape
+            self.active_batch_sizes.append(bsz)
+            logits = torch.zeros(bsz, grid_h, grid_w, self.vocab_size, device=x_emb.device)
+            puzzle_ids = h[:, 0, 0, 0].long().tolist()
+            for row, pid in enumerate(puzzle_ids):
+                stabilize_at, high_conf_at = self._schedule[pid]
+                if self._step_counter < stabilize_at:
+                    tok = self._step_counter % self.vocab_size
+                    amp = 5.0
+                else:
+                    tok = (pid + 1) % self.vocab_size
+                    is_high = high_conf_at is not None and self._step_counter >= high_conf_at
+                    amp = 5.0 if is_high else 0.5
+                logits[row, :, :, tok] = amp
+            halt_logit = torch.full((bsz,), -10.0, device=x_emb.device)
+            return h.detach(), logits, halt_logit
+
+    # Item 0: stabilizes at step 1, high conf from step 1 -> stable_count=2 at step 3 -> conf-gated halt at step 3
+    # Item 1: stabilizes at step 1, high conf at step 5 -> stable_count>=2 at steps 3,4 (low conf) -> conf-gated halt at step 5
+    # Item 2: stabilizes at step 1, never high conf -> hits fallback_patience=6 at step 7 (stable_count=6)
+    # Item 3: never stabilizes -> runs to max_steps=10
+    schedule = {
+        0: (1, 1),
+        1: (1, 5),
+        2: (1, None),
+        3: (99, None),
+    }
+    model = ConfidenceControlledModel(schedule=schedule, vocab_size=4)
+    model.eval()
+    x = torch.zeros(4, 16, dtype=torch.long)
+
+    softmax_batch_sizes: list[int] = []
+    orig_softmax = F.softmax
+
+    def tracking_softmax(inp: torch.Tensor, *args, **kwargs):
+        softmax_batch_sizes.append(inp.size(0))
+        return orig_softmax(inp, *args, **kwargs)
+
+    # Patch F.softmax inside src.model to verify softmax runs only on is_stable active items
+    import src.model as model_module
+
+    orig_mod_softmax = model_module.F.softmax
+    model_module.F.softmax = tracking_softmax
+    try:
+        preds, exits, stats = model.predict(
+            x,
+            grid_h=4,
+            grid_w=4,
+            max_steps=10,
+            min_steps=3,
+            patience=2,
+            conf_threshold=0.70,
+            fallback_patience=6,
+            return_stats=True,
+        )
+    finally:
+        model_module.F.softmax = orig_mod_softmax
+
+    assert exits.tolist() == [3, 5, 7, 10]
+    assert torch.all(preds[0] == 1)
+    assert torch.all(preds[1] == 2)
+    assert torch.all(preds[2] == 3)
+    assert stats["early_halt_count"] == 3.0
+    assert stats["conf_trigger_count"] == 2.0
+    assert stats["halt_head_trigger_count"] == 0.0
+
+    # Active-item compaction: batch shrinks after steps 3, 5, and 7
+    assert model.active_batch_sizes == [4, 4, 4, 3, 3, 2, 2, 1, 1, 1]
+
+    # Softmax was called only on is_stable subset (never on unstable item 3, and never at steps 8-9 when only item 3 remains)
+    # Step 3: items {0,1,2} stable -> 3
+    # Step 4: items {1,2} stable -> 2
+    # Step 5: items {1,2} stable -> 2
+    # Step 6: item {2} stable -> 1
+    # Step 7: item {2} stable -> 1
+    # Steps 8,9: only item 3 active & unstable -> 0 calls
+    assert softmax_batch_sizes == [3, 2, 2, 1, 1]
+
+    # With fallback_patience=None, item 2 (stable at low confidence) runs all the way to max_steps=10
+    model_no_fb = ConfidenceControlledModel(schedule=schedule, vocab_size=4)
+    model_no_fb.eval()
+    _, exits_no_fb, stats_no_fb = model_no_fb.predict(
+        x,
+        grid_h=4,
+        grid_w=4,
+        max_steps=10,
+        min_steps=3,
+        patience=2,
+        conf_threshold=0.70,
+        fallback_patience=None,
+        return_stats=True,
+    )
+    assert exits_no_fb.tolist() == [3, 5, 10, 10]
+    assert stats_no_fb["early_halt_count"] == 2.0
+    assert stats_no_fb["conf_trigger_count"] == 2.0
+
+    # Invalid fallback_patience raises ValueError
+    with pytest.raises(ValueError, match="fallback_patience"):
+        model_no_fb.predict(x, grid_h=4, grid_w=4, fallback_patience=0)
+
+
+def test_predict_batch_resolution_invariance_step_budgets() -> None:
+    torch = pytest.importorskip("torch")
+    from src.infer import predict_batch
+    from src.model import TinyRecursiveModel
+
+    torch.manual_seed(42)
+    model = TinyRecursiveModel(vocab_size=12, dim=32, depth=1)
+    model.eval()
+
+    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 24)):
+        x = torch.randint(0, 12, (3, grid_h * grid_w))
+        preds, meta = predict_batch(model, x, grid_h=grid_h, grid_w=grid_w, batch_size=2)
+        assert preds.shape == (3, grid_h * grid_w)
+        assert meta["max_steps"] == expected_max_steps
+        assert meta["conf_threshold"] == pytest.approx(0.70)
+        assert meta["fallback_patience"] == 6
+        assert meta["track_peak_conf"] is True
+        assert 0.0 <= meta["early_halt_rate"] <= 1.0
+        assert 0.0 <= meta["conf_trigger_rate"] <= meta["early_halt_rate"] + 1e-9
+        assert 0.0 <= meta["peak_restore_rate"] <= 1.0
+        assert meta["min_steps"] <= meta["mean_exit_steps"] <= meta["max_steps"]
+
+
+def test_peak_confidence_drift_guard() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    import src.model as model_module
+    from src.model import TinyRecursiveModel
+
+    class DriftControlledModel(TinyRecursiveModel):
+        """Scripted per-item confidence and token trajectory to test peak-confidence rollback."""
+
+        def __init__(self, vocab_size: int = 4) -> None:
+            super().__init__(vocab_size=vocab_size, dim=16, depth=1)
+            self._step_counter = 0
+
+        def init_state(self, batch_size: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
+            state = torch.zeros(batch_size, grid_h, grid_w, self.dim, device=device)
+            for idx in range(batch_size):
+                state[idx, :, :, 0] = float(idx)
+            return state
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            self._step_counter += 1
+            step = self._step_counter
+            bsz, grid_h, grid_w, _ = x_emb.shape
+            logits = torch.zeros(bsz, grid_h, grid_w, self.vocab_size, device=x_emb.device)
+            puzzle_ids = h[:, 0, 0, 0].long().tolist()
+
+            for row, pid in enumerate(puzzle_ids):
+                if pid == 0:
+                    # Item 0: oscillates and drifts after peaking at step 4 (tok=1, amp=3.0 -> high mean_conf),
+                    # then drops confidence (amp=0.3) and changes token -> hits max_steps=9 -> restores tok=1.
+                    if step == 4:
+                        tok, amp = 1, 3.0
+                    else:
+                        tok, amp = (step % 2) + 2, 0.3
+                elif pid == 1:
+                    # Item 1: peaks at step 3 (tok=2, amp=1.5 -> below 0.70 min_conf? wait: exp(1.5)/(exp(1.5)+3)=0.599 < 0.70),
+                    # then stabilizes at tok=3 with lower amp=0.4 from step 4 onward -> hits fallback_patience=4 at step 8
+                    # (stable transitions 5,6,7,8 -> stable_count=4) -> restores peak tok=2!
+                    if step == 3:
+                        tok, amp = 2, 1.5
+                    else:
+                        tok, amp = 3, 0.4
+                elif pid == 2:
+                    # Item 2: stabilizes immediately at tok=1 with high confidence (amp=5.0 -> > 0.96 >= 0.70)
+                    # -> exits via conf_gate at step 3 with tok=1 (no rollback).
+                    tok, amp = 1, 5.0
+                else:
+                    # Item 3: never stabilizes (oscillates), confidence rises monotonically up to max_steps=9
+                    # -> keeps final step prediction (tok=1 at step 9), no rollback.
+                    tok = 1 if step == 9 else (step % 2) + 2
+                    amp = 0.2 * step
+                logits[row, :, :, tok] = amp
+
+            halt_logit = torch.full((bsz,), -10.0, device=x_emb.device)
+            return h.detach(), logits, halt_logit
+
+    model = DriftControlledModel(vocab_size=4)
+    model.eval()
+    x = torch.zeros(4, 16, dtype=torch.long)
+
+    softmax_calls = 0
+    orig_softmax = F.softmax
+
+    def counting_softmax(inp: torch.Tensor, *args, **kwargs):
+        nonlocal softmax_calls
+        softmax_calls += 1
+        return orig_softmax(inp, *args, **kwargs)
+
+    orig_mod_softmax = model_module.F.softmax
+    model_module.F.softmax = counting_softmax
+    try:
+        preds, exits, stats = model.predict(
+            x,
+            grid_h=4,
+            grid_w=4,
+            max_steps=9,
+            min_steps=3,
+            patience=2,
+            conf_threshold=0.70,
+            fallback_patience=4,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+    finally:
+        model_module.F.softmax = orig_mod_softmax
+
+    assert exits.tolist() == [9, 8, 3, 9]
+    assert torch.all(preds[0] == 1), "Expected drifted timeout item 0 to restore peak-confidence prediction"
+    assert torch.all(preds[1] == 2), "Expected drifted fallback item 1 to restore peak-confidence prediction"
+    assert torch.all(preds[2] == 1), "Expected confident early-exit item 2 to keep its exit prediction"
+    assert torch.all(preds[3] == 1), "Expected monotonically rising item 3 to keep final step prediction"
+    assert stats["early_halt_count"] == 2.0
+    assert stats["conf_trigger_count"] == 1.0
+    assert stats["peak_restore_count"] == 2.0
+    # Single-pass softmax reuse: called once per step for steps 3..9 (7 calls total, never duplicated for conf_gate)
+    assert softmax_calls == 7
+
+
 

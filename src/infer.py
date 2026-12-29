@@ -22,14 +22,19 @@ def predict_batch(
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
-    # Scale max_steps mildly with grid perimeter for OOD size extrapolation
-    max_steps = max(12, min(24, grid_h + grid_w))
+    # Allow 36 steps on compact grids (<= 100 cells) for slow-channel convergence,
+    # while capping larger grids (> 100 cells) at 24 steps to guard against OOD late-step drift.
+    max_steps = 36 if grid_h * grid_w <= 100 else 24
     min_steps = 3
     patience = 2
+    conf_threshold = 0.70
+    fallback_patience = 6
+    track_peak_conf = True
 
     early_halt_total = 0.0
     halt_head_total = 0.0
     conf_total = 0.0
+    peak_restore_total = 0.0
 
     for i in range(0, x.size(0), batch_size):
         bx = x[i : i + batch_size]
@@ -40,6 +45,9 @@ def predict_batch(
             max_steps=max_steps,
             min_steps=min_steps,
             patience=patience,
+            conf_threshold=conf_threshold,
+            fallback_patience=fallback_patience,
+            track_peak_conf=track_peak_conf,
             return_stats=True,
         )
         preds_all.append(preds)
@@ -47,6 +55,7 @@ def predict_batch(
         early_halt_total += stats["early_halt_count"]
         halt_head_total += stats["halt_head_trigger_count"]
         conf_total += stats["conf_trigger_count"]
+        peak_restore_total += stats["peak_restore_count"]
 
     n_total = max(1, x.size(0))
     preds_cat = torch.cat(preds_all, dim=0) if preds_all else torch.empty_like(x)
@@ -55,10 +64,14 @@ def predict_batch(
         "mean_exit_steps": round(exits_cat.float().mean().item(), 2) if exits_cat.numel() > 0 else 0.0,
         "patience": patience,
         "stability_patience": patience,
+        "fallback_patience": fallback_patience,
+        "conf_threshold": conf_threshold,
+        "track_peak_conf": track_peak_conf,
         "min_steps": min_steps,
         "max_steps": max_steps,
         "early_halt_rate": round(early_halt_total / n_total, 4),
         "halt_head_trigger_rate": round(halt_head_total / n_total, 4),
         "conf_trigger_rate": round(conf_total / n_total, 4),
+        "peak_restore_rate": round(peak_restore_total / n_total, 4),
     }
     return preds_cat, meta

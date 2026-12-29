@@ -354,12 +354,16 @@ class TinyRecursiveModel(nn.Module):
         halt_threshold: float | None = None,
         stability_patience: int = 2,
         conf_threshold: float | None = None,
+        fallback_patience: int | None = 6,
+        track_peak_conf: bool = False,
         return_stats: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-        """Resolution-invariant iterative refinement with stability halting and active-item compaction."""
+        """Resolution-invariant iterative refinement with stability halting, peak-confidence drift guard, and active-item compaction."""
         effective_patience = stability_patience if patience is None else patience
         if patience is not None and patience < 1:
             raise ValueError(f"Expected patience >= 1, got {patience}")
+        if fallback_patience is not None and fallback_patience < 1:
+            raise ValueError(f"Expected fallback_patience >= 1, got {fallback_patience}")
 
         B = x.size(0)
         device = x.device
@@ -372,6 +376,7 @@ class TinyRecursiveModel(nn.Module):
                     "early_halt_count": 0.0,
                     "halt_head_trigger_count": 0.0,
                     "conf_trigger_count": 0.0,
+                    "peak_restore_count": 0.0,
                 }
             return final_preds, exit_steps
 
@@ -382,9 +387,14 @@ class TinyRecursiveModel(nn.Module):
         prev_preds: torch.Tensor | None = None
         stable_count = torch.zeros(B, dtype=torch.long, device=device)
 
+        best_score = torch.full((B,), -1.0, device=device) if track_peak_conf else None
+        best_preds = torch.zeros_like(x) if track_peak_conf else None
+        best_step = torch.zeros(B, dtype=torch.long, device=device) if track_peak_conf else None
+
         early_halt_count = 0
         halt_head_trigger_count = 0
         conf_trigger_count = 0
+        peak_restore_count = 0
         preds = final_preds
 
         for step in range(1, max_steps + 1):
@@ -397,36 +407,68 @@ class TinyRecursiveModel(nn.Module):
                 stable_count = torch.where(same, stable_count + 1, torch.zeros_like(stable_count))
             prev_preds = preds
 
+            active_max_p: torch.Tensor | None = None
+            if track_peak_conf and step >= min_steps:
+                assert best_score is not None and best_preds is not None and best_step is not None
+                active_max_p = F.softmax(flat_logits, dim=-1).max(dim=-1).values
+                mean_conf = active_max_p.mean(dim=-1)
+                improved = mean_conf >= best_score[active_idx]
+                if improved.any():
+                    imp_global = active_idx[improved]
+                    best_score[imp_global] = mean_conf[improved]
+                    best_preds[imp_global] = preds[improved]
+                    best_step[imp_global] = step
+
             if step >= min_steps and step < max_steps:
+                n_active = active_idx.size(0)
                 if effective_patience > 0:
                     is_stable = stable_count >= effective_patience
                 else:
-                    is_stable = torch.ones(active_idx.size(0), dtype=torch.bool, device=device)
+                    is_stable = torch.ones(n_active, dtype=torch.bool, device=device)
 
-                if is_stable.any():
+                if fallback_patience is not None:
+                    fallback_gate = stable_count >= fallback_patience
+                else:
+                    fallback_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
+
+                if is_stable.any() or fallback_gate.any():
                     use_gate = (halt_threshold is not None) or (conf_threshold is not None)
+                    halt_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
+                    conf_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
                     if use_gate:
-                        if halt_threshold is not None:
-                            halt_gate = torch.sigmoid(halt_logit) >= halt_threshold
-                        else:
-                            halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                        if is_stable.any():
+                            if halt_threshold is not None:
+                                halt_gate[is_stable] = torch.sigmoid(halt_logit[is_stable]) >= halt_threshold
 
-                        if conf_threshold is not None:
-                            probs = F.softmax(flat_logits, dim=-1)
-                            min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
-                            conf_gate = min_cell_conf >= conf_threshold
-                        else:
-                            conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
+                            if conf_threshold is not None:
+                                if active_max_p is not None:
+                                    min_cell_conf = active_max_p[is_stable].min(dim=-1).values
+                                else:
+                                    stable_logits = flat_logits[is_stable]
+                                    probs = F.softmax(stable_logits, dim=-1)
+                                    min_cell_conf = probs.max(dim=-1).values.min(dim=-1).values
+                                conf_gate[is_stable] = min_cell_conf >= conf_threshold
 
-                        newly_halted = is_stable & (halt_gate | conf_gate)
+                        confident_halt = is_stable & (halt_gate | conf_gate)
+                        newly_halted = confident_halt | fallback_gate
                     else:
-                        halt_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
-                        conf_gate = torch.zeros(active_idx.size(0), dtype=torch.bool, device=device)
-                        newly_halted = is_stable
+                        confident_halt = is_stable
+                        newly_halted = is_stable | fallback_gate
 
                     if newly_halted.any():
                         halted_global = active_idx[newly_halted]
-                        final_preds[halted_global] = preds[newly_halted]
+                        halted_preds = preds[newly_halted]
+                        if track_peak_conf:
+                            assert best_preds is not None and best_step is not None
+                            fallback_only = fallback_gate[newly_halted] & (~confident_halt[newly_halted])
+                            use_peak = fallback_only & (best_step[halted_global] > 0)
+                            if use_peak.any():
+                                halted_preds = halted_preds.clone()
+                                halted_preds[use_peak] = best_preds[halted_global[use_peak]]
+                                restored = use_peak & (best_step[halted_global] < step)
+                                peak_restore_count += int(restored.sum().item())
+
+                        final_preds[halted_global] = halted_preds
                         exit_steps[halted_global] = step
 
                         early_halt_count += int(newly_halted.sum().item())
@@ -444,13 +486,24 @@ class TinyRecursiveModel(nn.Module):
                         stable_count = stable_count[keep]
 
         if active_idx.numel() > 0:
-            final_preds[active_idx] = preds
+            if track_peak_conf:
+                assert best_preds is not None and best_step is not None
+                has_best = best_step[active_idx] > 0
+                if has_best.any():
+                    use_best = active_idx[has_best]
+                    final_preds[use_best] = best_preds[use_best]
+                    peak_restore_count += int((best_step[use_best] < max_steps).sum().item())
+                if (~has_best).any():
+                    final_preds[active_idx[~has_best]] = preds[~has_best]
+            else:
+                final_preds[active_idx] = preds
 
         if return_stats:
             stats = {
                 "early_halt_count": float(early_halt_count),
                 "halt_head_trigger_count": float(halt_head_trigger_count),
                 "conf_trigger_count": float(conf_trigger_count),
+                "peak_restore_count": float(peak_restore_count),
             }
             return final_preds, exit_steps, stats
         return final_preds, exit_steps
