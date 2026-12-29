@@ -99,8 +99,8 @@ def train_model(
     fp_weight = 0.20
     fp_unsolved_scale = 0.0
     halt_weight = 0.5
-    changed_weight_max = 2.0
-    changed_weight_anneal_end = 0.5
+    changed_weight_max = 1.0
+    changed_weight_scale = 0.0
 
     replay_x = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
     replay_y = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
@@ -132,15 +132,8 @@ def train_model(
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
-            # Mild early-annealed inverse-sparsity changed-cell weighting: cosine-anneal
-            # from 1.0 to 0.0 over the first half of training so sparse-edit grids break
-            # out of majority-class collapse while the entire second half (including replay)
-            # trains with calibrated unweighted CE for exact match and OOD generalization.
-            if progress >= changed_weight_anneal_end:
-                changed_weight_scale = 0.0
-            else:
-                anneal_t = min(1.0, progress / max(1e-6, changed_weight_anneal_end))
-                changed_weight_scale = 0.5 * (1.0 + math.cos(math.pi * anneal_t))
+            # Keep CE unweighted (changed_weight_scale=0.0) on top of PR #28 axial convs so
+            # fast-propagating grids preserve calibrated logits for exact match and OOD generalization.
 
             cur_bsz = bx.size(0)
             init_h: torch.Tensor | None = None
