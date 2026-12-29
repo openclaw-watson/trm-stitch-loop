@@ -56,6 +56,7 @@ def train_model(
     vocab_size: int,
     train_budget_sec: float,
     seed: int = 42,
+    max_train_samples: int | None = None,
 ) -> tuple[TinyRecursiveModel, dict[str, Any]]:
     torch.manual_seed(seed)
     device = torch.device("cpu")
@@ -82,6 +83,7 @@ def train_model(
     n_samples = train_x.size(0)
     steps = 0
     epochs = 0
+    samples_seen = 0
     last_loss = float("nan")
     last_exact = 0.0
     last_fp_loss = 0.0
@@ -117,17 +119,28 @@ def train_model(
 
     model.train()
     while time.perf_counter() < deadline:
+        if max_train_samples is not None and samples_seen >= max_train_samples:
+            break
         perm = torch.randperm(n_samples, generator=batch_gen)
         epochs += 1
         for i in range(0, n_samples, batch_size):
             if time.perf_counter() >= deadline:
                 break
+            if max_train_samples is not None and samples_seen >= max_train_samples:
+                break
             idx = perm[i : i + batch_size]
+            if max_train_samples is not None:
+                rem = max_train_samples - samples_seen
+                if idx.size(0) > rem:
+                    idx = idx[:rem]
             bx = train_x[idx].to(device)
             by = train_y[idx].to(device)
             bx, by = prepare_batch(bx, by, grid_h=grid_h, grid_w=grid_w, vocab_size=vocab_size, generator=batch_gen)
 
-            progress = min(1.0, (time.perf_counter() - t_start) / max(1.0, train_budget_sec))
+            if max_train_samples is not None:
+                progress = min(1.0, samples_seen / max(1, max_train_samples))
+            else:
+                progress = min(1.0, (time.perf_counter() - t_start) / max(1.0, train_budget_sec))
             lr = _compute_lr(progress, lr_max=3e-3, lr_min=3e-4, warmup_frac=0.05)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
@@ -212,6 +225,7 @@ def train_model(
                 replay_size = min(replay_capacity, replay_size + take)
 
             steps += 1
+            samples_seen += cur_bsz
             ema_decay = min(0.995, (1.0 + steps) / (10.0 + steps))
             with torch.no_grad():
                 torch._foreach_lerp_(ema_params, model_params, 1.0 - ema_decay)
@@ -231,6 +245,8 @@ def train_model(
     meta = {
         "steps": steps,
         "epochs": epochs,
+        "samples_seen": samples_seen,
+        "max_train_samples": max_train_samples,
         "dim": model.dim,
         "batch_size": batch_size,
         "ema_decay_final": round(ema_decay, 5),

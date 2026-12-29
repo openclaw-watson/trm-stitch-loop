@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       budget_sec:
-        description: "Optional override for per-task CPU train budget (seconds)"
+        description: "Optional override for per-task wall-clock safety ceiling (seconds)"
         required: false
-        default: "90"
+        default: ""
 
 permissions:
   contents: read
@@ -59,8 +59,12 @@ jobs:
         env:
           HOLDOUT_SEED: ${{ secrets.HOLDOUT_SEED }}
         run: |
-          BUDGET="${{ github.event.inputs.budget_sec || '90' }}"
-          python -m eval.benchmark --split both --budget-sec "$BUDGET" --output-dir metrics
+          BUDGET="${{ github.event.inputs.budget_sec }}"
+          if [ -n "$BUDGET" ]; then
+            python -m eval.benchmark --split both --budget-sec "$BUDGET" --output-dir metrics
+          else
+            python -m eval.benchmark --split both --output-dir metrics
+          fi
 
       - name: Publish Scorecard Summary
         if: always()

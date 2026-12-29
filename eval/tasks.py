@@ -31,6 +31,7 @@ class TaskSpec:
     num_train: int
     num_dev_eval: int
     num_holdout_eval: int
+    max_train_samples: int
     train_budget_sec: float
 
     @property
@@ -53,7 +54,8 @@ TASK_SPECS: dict[str, TaskSpec] = {
         num_train=2000,
         num_dev_eval=200,
         num_holdout_eval=400,
-        train_budget_sec=90.0,
+        max_train_samples=32000,
+        train_budget_sec=210.0,
     ),
     "maze15": TaskSpec(
         name="maze15",
@@ -65,7 +67,8 @@ TASK_SPECS: dict[str, TaskSpec] = {
         num_train=2000,
         num_dev_eval=200,
         num_holdout_eval=400,
-        train_budget_sec=90.0,
+        max_train_samples=16000,
+        train_budget_sec=210.0,
     ),
     "maze_ood": TaskSpec(
         name="maze_ood",
@@ -77,7 +80,8 @@ TASK_SPECS: dict[str, TaskSpec] = {
         num_train=2000,
         num_dev_eval=200,
         num_holdout_eval=400,
-        train_budget_sec=90.0,
+        max_train_samples=32000,
+        train_budget_sec=210.0,
     ),
     "arc_comp": TaskSpec(
         name="arc_comp",
@@ -89,7 +93,8 @@ TASK_SPECS: dict[str, TaskSpec] = {
         num_train=2000,
         num_dev_eval=200,
         num_holdout_eval=400,
-        train_budget_sec=90.0,
+        max_train_samples=32000,
+        train_budget_sec=210.0,
     ),
 }
 

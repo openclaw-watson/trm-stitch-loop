@@ -1,7 +1,7 @@
 # Stitch Loop Custom Goal (Benchmark v2 — Paper-Grade Universal Recursive Reasoning)
 
 ## Scientific Objective
-Discover **strictly domain-agnostic** recursive reasoning mechanisms that maximize `composite_exact_match` across four hard, diverse tasks — including **zero-shot out-of-distribution (OOD) grid-size extrapolation (`9x9 -> 15x15`)** — trained from scratch on CPU within 90s per task from a fixed 2,000-example dataset.
+Discover **strictly domain-agnostic** recursive reasoning mechanisms that maximize `composite_exact_match` across four hard, diverse tasks — including **zero-shot out-of-distribution (OOD) grid-size extrapolation (`9x9 -> 15x15`)** — trained from scratch on CPU under a **100% deterministic fixed-sample budget** (`32,000` training samples on 8×8/9×9 grids, `16,000` on 15×15 grids; hard `210s/task` wall-clock safety ceiling) from a fixed 2,000-example dataset.
 
 Unlike Benchmark v1 (which reached 94.83% holdout on 6x6 Sudoku, 9x9 Maze, and 6x6 Mini-ARC, tagged `v1-94.83`), Benchmark v2 enforces **zero task-specific branching** so every winning PR represents a genuinely general algorithmic advance.
 
@@ -18,7 +18,7 @@ Unlike Benchmark v1 (which reached 94.83% holdout on 6x6 Sudoku, 9x9 Maze, and 6
 2. **Strict Domain-Agnosticism (AST-checked):** NEVER import `eval.*`, NEVER reference task names (`sudoku`, `maze`, `arc`, `spec.name`, `box_shape`, `maze_loss_mode`), and NEVER branch on task identity or hardcode task-specific symmetries/rules in `src/`.
 3. **Resolution Invariance:** Models trained on `(H_train, W_train)` MUST run zero-shot on arbitrary `(H_eval, W_eval)` grids (`maze_ood`: 9×9 → 15×15).
 4. **Fixed Training Data:** `eval/benchmark.py` passes a fixed 2,000-example training set directly to `src/train.py`. Do not generate external puzzles or leak eval logic.
-5. **Resource Ceilings:** `param_count <= 2,000,000`, `train_wall_sec <= 90s/task`, `infer_ms_per_puzzle <= 80.0 ms` on CPU.
+5. **Resource Ceilings:** `param_count <= 2,000,000`, `samples_seen <= max_train_samples` (`32,000` on 8×8/9×9, `16,000` on 15×15), `train_wall_sec <= 210s/task` safety ceiling, and `infer_ms_per_puzzle <= 80.0 ms` on CPU. Always drive LR/schedule progress from `samples_seen / max_train_samples` (not wall-clock time) so results are 100% deterministic across CPU runners!
 
 ## Editable Files
 - `src/model.py` — Universal resolution-invariant architecture, recursive update law, halting head

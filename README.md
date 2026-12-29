@@ -27,7 +27,7 @@ Benchmark v2 removes all task-specific shortcuts (`eval/benchmark.py` passes onl
 - `eval/` and `.github/workflows/` immutable on PRs
 - **AST domain-agnosticism check:** zero task names, task-specific branches, or `eval.*` imports in `src/`
 - **Resolution invariance:** `maze_ood` verifies zero-shot `9×9 → 15×15` inference
-- `param_count <= 2,000,000`, `train_budget_sec = 90s/task`, `infer_ms_per_puzzle <= 80.0 ms` on CPU
+- `param_count <= 2,000,000`, deterministic `max_train_samples` (`32,000` on 8×8/9×9, `16,000` on 15×15) with `train_budget_sec = 210s/task` wall-clock safety ceiling, `infer_ms_per_puzzle <= 80.0 ms` on CPU
 - Secret-seeded `holdout` evaluation (`secrets.HOLDOUT_SEED`) auto-posted to every PR
 
 See [`LOOP_GOAL.md`](LOOP_GOAL.md) for the research backlog and [`STITCH_PROMPTS.md`](STITCH_PROMPTS.md) for the ready-to-paste Stitch Loop prompt.
