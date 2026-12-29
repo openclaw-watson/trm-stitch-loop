@@ -31,17 +31,41 @@ class RMSNorm(nn.Module):
 
 
 class SpatialConvBlock(nn.Module):
-    """Resolution-invariant 2D spatial block: 3x3 depthwise conv + global row/col mean + channel MLP."""
+    """Resolution-invariant 2D spatial block: local/axial depthwise conv + row/col global proj + channel MLP."""
 
-    def __init__(self, dim: int, channel_expansion: float = 2.0) -> None:
+    def __init__(
+        self,
+        dim: int,
+        channel_expansion: float = 2.0,
+        axial_kernel: int = 0,
+    ) -> None:
         super().__init__()
+        if axial_kernel < 0 or (axial_kernel > 0 and axial_kernel % 2 == 0):
+            raise ValueError(f"axial_kernel must be 0 or an odd positive integer, got {axial_kernel}")
         channel_hidden = max(32, int(dim * channel_expansion))
+        self.axial_kernel = axial_kernel
 
         self.norm_spatial = RMSNorm(dim)
-        self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
-        nn.init.normal_(self.dwconv.weight, std=0.05)
-        if self.dwconv.bias is not None:
-            nn.init.zeros_(self.dwconv.bias)
+        if axial_kernel > 1:
+            pad = axial_kernel // 2
+            self.dwconv: nn.Conv2d | None = None
+            self.dw_row: nn.Conv2d | None = nn.Conv2d(
+                dim, dim, kernel_size=(1, axial_kernel), padding=(0, pad), groups=dim, bias=True
+            )
+            self.dw_col: nn.Conv2d | None = nn.Conv2d(
+                dim, dim, kernel_size=(axial_kernel, 1), padding=(pad, 0), groups=dim, bias=False
+            )
+            nn.init.normal_(self.dw_row.weight, std=0.035)
+            assert self.dw_row.bias is not None
+            nn.init.zeros_(self.dw_row.bias)
+            nn.init.normal_(self.dw_col.weight, std=0.035)
+        else:
+            self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+            nn.init.normal_(self.dwconv.weight, std=0.05)
+            if self.dwconv.bias is not None:
+                nn.init.zeros_(self.dwconv.bias)
+            self.dw_row = None
+            self.dw_col = None
 
         # Lightweight resolution-invariant row/col summary projections
         self.row_proj = nn.Linear(dim, dim, bias=False)
@@ -59,10 +83,14 @@ class SpatialConvBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, H, W, D]
         h = self.norm_spatial(x)
-        h_dw = self.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        h_row = self.row_proj(h.mean(dim=2, keepdim=True))
-        h_col = self.col_proj(h.mean(dim=1, keepdim=True))
-        x = x + h_dw + h_row + h_col
+        h_nchw = h.permute(0, 3, 1, 2)
+        if self.dw_row is not None and self.dw_col is not None:
+            h_spatial = (self.dw_row(h_nchw) + self.dw_col(h_nchw)).permute(0, 2, 3, 1)
+        else:
+            assert self.dwconv is not None
+            h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
+        h_global = self.row_proj(h.mean(dim=2, keepdim=True)) + self.col_proj(h.mean(dim=1, keepdim=True))
+        x = x + h_spatial + h_global
         x = x + self.channel_mlp(self.norm_channel(x))
         return x
 
@@ -70,7 +98,9 @@ class SpatialConvBlock(nn.Module):
 class ResolutionInvariantNet(nn.Module):
     def __init__(self, dim: int, depth: int = 2) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList([SpatialConvBlock(dim=dim) for _ in range(depth)])
+        self.blocks = nn.ModuleList(
+            [SpatialConvBlock(dim=dim, axial_kernel=(7 if idx == depth - 1 else 0)) for idx in range(depth)]
+        )
         self.final_norm = RMSNorm(dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
