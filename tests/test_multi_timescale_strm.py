@@ -152,9 +152,9 @@ def test_prediction_stability_early_exit() -> None:
         "conf_trigger_rate",
     ):
         assert key in meta
-    assert meta["patience"] == 2
+    assert meta["patience"] == 3
     assert meta["fallback_patience"] == 6
-    assert meta["conf_threshold"] == pytest.approx(0.70)
+    assert meta["conf_threshold"] == pytest.approx(0.95)
     assert meta["min_steps"] == 3
     assert meta["max_steps"] == 36
     assert meta["min_steps"] <= meta["mean_exit_steps"] <= meta["max_steps"]
@@ -422,12 +422,13 @@ def test_predict_batch_resolution_invariance_step_budgets() -> None:
     model = TinyRecursiveModel(vocab_size=12, dim=32, depth=1)
     model.eval()
 
-    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 24)):
+    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 45), (20, 20, 48)):
         x = torch.randint(0, 12, (3, grid_h * grid_w))
         preds, meta = predict_batch(model, x, grid_h=grid_h, grid_w=grid_w, batch_size=2)
         assert preds.shape == (3, grid_h * grid_w)
         assert meta["max_steps"] == expected_max_steps
-        assert meta["conf_threshold"] == pytest.approx(0.70)
+        assert meta["patience"] == 3
+        assert meta["conf_threshold"] == pytest.approx(0.95)
         assert meta["fallback_patience"] == 6
         assert meta["track_peak_conf"] is True
         assert 0.0 <= meta["early_halt_rate"] <= 1.0
