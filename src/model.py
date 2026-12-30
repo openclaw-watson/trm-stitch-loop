@@ -48,13 +48,14 @@ class SpatialConvBlock(nn.Module):
         self.norm_spatial = RMSNorm(dim)
         if axial_kernel > 1:
             pad = axial_kernel // 2
-            self.dwconv: nn.Conv2d | None = None
+            self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim, bias=False)
             self.dw_row: nn.Conv2d | None = nn.Conv2d(
                 dim, dim, kernel_size=(1, axial_kernel), padding=(0, pad), groups=dim, bias=True
             )
             self.dw_col: nn.Conv2d | None = nn.Conv2d(
                 dim, dim, kernel_size=(axial_kernel, 1), padding=(pad, 0), groups=dim, bias=False
             )
+            nn.init.normal_(self.dwconv.weight, std=0.035)
             nn.init.normal_(self.dw_row.weight, std=0.035)
             assert self.dw_row.bias is not None
             nn.init.zeros_(self.dw_row.bias)
@@ -85,9 +86,8 @@ class SpatialConvBlock(nn.Module):
         h = self.norm_spatial(x)
         h_nchw = h.permute(0, 3, 1, 2)
         if self.dw_row is not None and self.dw_col is not None:
-            h_spatial = (self.dw_row(h_nchw) + self.dw_col(h_nchw)).permute(0, 2, 3, 1)
+            h_spatial = (self.dwconv(h_nchw) + self.dw_row(h_nchw) + self.dw_col(h_nchw)).permute(0, 2, 3, 1)
         else:
-            assert self.dwconv is not None
             h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
         h_global = self.row_proj(h.mean(dim=2, keepdim=True)) + self.col_proj(h.mean(dim=1, keepdim=True))
         x = x + h_spatial + h_global
