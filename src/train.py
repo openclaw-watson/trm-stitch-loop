@@ -91,14 +91,15 @@ def train_model(
     last_halt_loss = 0.0
     seq_len = grid_h * grid_w
 
-    # Lightweight fresh ring buffer of detached end-of-horizon latent states.
-    # Small capacity keeps replayed states on-policy (1-2 optimizer steps old),
-    # warmup ensures early training sees 100% fresh puzzles, and gating on
-    # observed solving progress (exact_ema > 0) avoids wasting fresh batches
-    # before solving begins.
-    replay_capacity = 64
-    replay_max_per_batch = max(1, batch_size // 4)
-    replay_warmup_progress = 0.45
+    # Multi-hop ring buffer of detached end-of-horizon latent states.
+    # Chaining up to max_hops=3 covers recurrent horizons across steps 1..24 while
+    # dropping items at max_hops, warmup keeps early training fresh, and gating on
+    # observed solving progress (exact_ema > 0) avoids wasting batches before solving begins.
+    replay_capacity = 96
+    replay_max_per_batch = 6
+    replay_warmup_progress = 0.25
+    replay_max_hops = 3
+    latent_noise_std = 0.05
     fp_weight = 0.20
     fp_unsolved_scale = 0.0
     halt_weight = 0.5
@@ -108,9 +109,11 @@ def train_model(
     replay_x = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
     replay_y = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
     replay_h = torch.empty((replay_capacity, grid_h, grid_w, model.dim), dtype=torch.float32, device=device)
+    replay_hops = torch.zeros(replay_capacity, dtype=torch.long, device=device)
     replay_size = 0
     replay_ptr = 0
     replay_batches = 0
+    replay_hop_counts: dict[str, int] = {str(hop): 0 for hop in range(1, replay_max_hops + 1)}
     exact_ema = 0.0
     last_changed_weight_scale = 1.0
 
@@ -152,6 +155,7 @@ def train_model(
             cur_bsz = bx.size(0)
             init_h: torch.Tensor | None = None
             is_replay: torch.Tensor | None = None
+            rep_hops: torch.Tensor | None = None
             n_rep = 0
 
             if exact_ema > 0.0:
@@ -168,7 +172,7 @@ def train_model(
                 and replay_size >= effective_replay_max
                 and cur_bsz >= 8
             ):
-                n_rep = min(effective_replay_max, cur_bsz // 4)
+                n_rep = min(effective_replay_max, cur_bsz // 2)
                 rep_idx = torch.randint(0, replay_size, (n_rep,), generator=batch_gen, device=device)
                 bx = bx.clone()
                 by = by.clone()
@@ -179,6 +183,11 @@ def train_model(
                 init_h[:n_rep] = replay_h[rep_idx]
                 is_replay = torch.zeros(cur_bsz, dtype=torch.bool, device=device)
                 is_replay[:n_rep] = True
+                rep_hops = replay_hops[rep_idx].clone()
+                for hop_val in rep_hops.tolist():
+                    hop_key = str(int(hop_val))
+                    if hop_key in replay_hop_counts:
+                        replay_hop_counts[hop_key] += 1
                 replay_batches += 1
 
             optimizer.zero_grad(set_to_none=True)
@@ -195,33 +204,67 @@ def train_model(
                 tail_start_step=3,
                 changed_weight_scale=changed_weight_scale,
                 changed_weight_max=changed_weight_max,
+                latent_noise_std=latent_noise_std,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model_params, 1.0)
             optimizer.step()
 
-            # Push fresh (non-replayed) end-of-horizon states into the ring buffer
-            # so replayed items train steps 7..12 without accumulating stale multi-hop drift.
+            # Push eligible replayed states (hops < replay_max_hops) with hops + 1 alongside
+            # fresh end-of-horizon states (hops = 1) so replay chains across steps 1..24.
+            push_x_parts: list[torch.Tensor] = []
+            push_y_parts: list[torch.Tensor] = []
+            push_h_parts: list[torch.Tensor] = []
+            push_hops_parts: list[torch.Tensor] = []
+
+            if n_rep > 0 and rep_hops is not None:
+                chain_mask = rep_hops < replay_max_hops
+                if chain_mask.any():
+                    push_x_parts.append(bx[:n_rep][chain_mask])
+                    push_y_parts.append(by[:n_rep][chain_mask])
+                    push_h_parts.append(final_h[:n_rep][chain_mask].detach())
+                    push_hops_parts.append(rep_hops[chain_mask] + 1)
+
             fresh_x = bx[n_rep:]
             fresh_y = by[n_rep:]
             fresh_h = final_h[n_rep:].detach()
             n_fresh = fresh_x.size(0)
             if n_fresh > 0:
-                take = min(n_fresh, replay_capacity)
+                push_x_parts.append(fresh_x)
+                push_y_parts.append(fresh_y)
+                push_h_parts.append(fresh_h)
+                push_hops_parts.append(torch.ones(n_fresh, dtype=torch.long, device=device))
+
+            if push_x_parts:
+                if len(push_x_parts) == 1:
+                    push_x = push_x_parts[0]
+                    push_y = push_y_parts[0]
+                    push_h = push_h_parts[0]
+                    push_hops = push_hops_parts[0]
+                else:
+                    push_x = torch.cat(push_x_parts, dim=0)
+                    push_y = torch.cat(push_y_parts, dim=0)
+                    push_h = torch.cat(push_h_parts, dim=0)
+                    push_hops = torch.cat(push_hops_parts, dim=0)
+                n_push = push_x.size(0)
+                take = min(n_push, replay_capacity)
                 end_ptr = replay_ptr + take
                 if end_ptr <= replay_capacity:
-                    replay_x[replay_ptr:end_ptr] = fresh_x[:take]
-                    replay_y[replay_ptr:end_ptr] = fresh_y[:take]
-                    replay_h[replay_ptr:end_ptr] = fresh_h[:take]
+                    replay_x[replay_ptr:end_ptr] = push_x[:take]
+                    replay_y[replay_ptr:end_ptr] = push_y[:take]
+                    replay_h[replay_ptr:end_ptr] = push_h[:take]
+                    replay_hops[replay_ptr:end_ptr] = push_hops[:take]
                 else:
                     first = replay_capacity - replay_ptr
                     second = take - first
-                    replay_x[replay_ptr:] = fresh_x[:first]
-                    replay_y[replay_ptr:] = fresh_y[:first]
-                    replay_h[replay_ptr:] = fresh_h[:first]
-                    replay_x[:second] = fresh_x[first:take]
-                    replay_y[:second] = fresh_y[first:take]
-                    replay_h[:second] = fresh_h[first:take]
+                    replay_x[replay_ptr:] = push_x[:first]
+                    replay_y[replay_ptr:] = push_y[:first]
+                    replay_h[replay_ptr:] = push_h[:first]
+                    replay_hops[replay_ptr:] = push_hops[:first]
+                    replay_x[:second] = push_x[first:take]
+                    replay_y[:second] = push_y[first:take]
+                    replay_h[:second] = push_h[first:take]
+                    replay_hops[:second] = push_hops[first:take]
                 replay_ptr = (replay_ptr + take) % replay_capacity
                 replay_size = min(replay_capacity, replay_size + take)
 
@@ -259,6 +302,9 @@ def train_model(
         "final_fp_loss": round(last_fp_loss, 5),
         "final_halt_loss": round(last_halt_loss, 4),
         "replay_batches": replay_batches,
+        "replay_max_hops": replay_max_hops,
+        "replay_hop_counts": replay_hop_counts,
+        "latent_noise_std": latent_noise_std,
         "fp_weight": fp_weight,
         "halt_weight": halt_weight,
         "num_train_samples": n_samples,

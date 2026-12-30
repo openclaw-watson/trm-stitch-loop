@@ -247,11 +247,14 @@ class TinyRecursiveModel(nn.Module):
         tail_start_step: int = 4,
         changed_weight_scale: float = 0.0,
         changed_weight_max: float = 5.0,
+        latent_noise_std: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         """Deep supervision loss with gated fixed-point contraction, inverse-sparsity weighting, and halt supervision.
 
         Returns (loss, metrics_dict, final_detached_h).
         """
+        if latent_noise_std < 0.0:
+            raise ValueError(f"Expected latent_noise_std >= 0, got {latent_noise_std}")
         B = x.size(0)
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
@@ -264,6 +267,8 @@ class TinyRecursiveModel(nn.Module):
             replay_mask = torch.zeros(B, dtype=torch.bool, device=x.device)
         else:
             replay_mask = is_replay.to(device=x.device, dtype=torch.bool)
+        has_replay = bool(replay_mask.any().item())
+        apply_latent_noise = self.training and latent_noise_std > 0.0
 
         # Data-driven changed-cell mask (targets != x) for inverse-sparsity CE weighting
         # and gating fixed-point contraction away from unchanged cells on unsolved grids.
@@ -287,10 +292,17 @@ class TinyRecursiveModel(nn.Module):
         last_logits = None
 
         for step_idx in range(1, steps + 1):
+            h_prev_clean = h.detach()
             if step_idx > 1 and (step_idx - 1) % self.bptt_window == 0:
-                h_prev = h.detach()
+                h_prev = h_prev_clean
             else:
                 h_prev = h
+            if apply_latent_noise:
+                if step_idx >= 2:
+                    h_prev = h_prev + torch.randn_like(h_prev) * latent_noise_std
+                elif has_replay:
+                    noise = torch.randn_like(h_prev) * latent_noise_std
+                    h_prev = h_prev + noise * replay_mask.to(dtype=h_prev.dtype).view(B, 1, 1, 1)
             if use_precomputed_step:
                 h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev, x_proj=x_proj)
             else:
@@ -329,11 +341,11 @@ class TinyRecursiveModel(nn.Module):
             step_loss = ce_loss + halt_weight * halt_loss
             total_halt = total_halt + halt_loss.detach()
 
-            # Fixed-point contraction regularization: penalize candidate update drift ||h_cand - h||^2
-            # only on fully solved grids or on already-correct changed cells during tail/replayed steps.
+            # Fixed-point contraction regularization: penalize candidate update drift ||h_cand - h_clean||^2
+            # against the clean unperturbed state so perturbed trajectories contract back to the fixed point.
             # Unchanged cells on unsolved grids are never contracted so spatial signals can propagate.
             if fp_weight > 0.0:
-                cell_drift = (h_cand - h_prev.detach()).pow(2).mean(dim=-1).reshape(B, grid_h * grid_w)
+                cell_drift = (h_cand - h_prev_clean).pow(2).mean(dim=-1).reshape(B, grid_h * grid_w)
                 tail_mask = is_tail.float().unsqueeze(1)  # (B, 1)
                 fp_cell_w = torch.maximum(exact_ok.unsqueeze(1), cell_ok * changed_mask * tail_mask)
                 if fp_unsolved_scale > 0.0:
