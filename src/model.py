@@ -158,7 +158,7 @@ class TinyRecursiveModel(nn.Module):
         ema_alpha_max: float = 0.85,
         alpha_jitter_std: float = 0.35,
         slow_dim: int | None = None,
-        bptt_window: int = 3,
+        bptt_window: int = 6,
     ) -> None:
         super().__init__()
         if not (0.0 < ema_alpha_min <= ema_alpha_max < 1.0):

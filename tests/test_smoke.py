@@ -71,7 +71,8 @@ def test_chunked_bptt_fast_channel_and_h_init_grad_flow() -> None:
 
     torch.manual_seed(0)
     model = TinyRecursiveModel(vocab_size=12)
-    assert model.bptt_window == 3
+    assert model.bptt_window == 6
+    assert model.n_sup_steps == 6
     assert model.slow_dim == 64
 
     x = torch.randint(0, 12, (4, 81))
@@ -87,6 +88,18 @@ def test_chunked_bptt_fast_channel_and_h_init_grad_flow() -> None:
     assert model.h_init.grad is not None
     assert torch.isfinite(model.h_init.grad).all()
     assert model.h_init.grad.norm().item() > 0.0
+
+    # Explicit bptt_window=3 still detaches at step_idx=4, producing different h_init.grad than bptt_window=6
+    model_w6 = TinyRecursiveModel(vocab_size=12, alpha_jitter_std=0.0, bptt_window=6)
+    model_w3 = TinyRecursiveModel(vocab_size=12, alpha_jitter_std=0.0, bptt_window=3)
+    model_w3.load_state_dict(model_w6.state_dict())
+    loss_w6, _ = model_w6.compute_loss(x, y, grid_h=9, grid_w=9)
+    loss_w3, _ = model_w3.compute_loss(x, y, grid_h=9, grid_w=9)
+    assert torch.allclose(loss_w6, loss_w3)
+    loss_w6.backward()
+    loss_w3.backward()
+    assert model_w6.h_init.grad is not None and model_w3.h_init.grad is not None
+    assert not torch.allclose(model_w6.h_init.grad, model_w3.h_init.grad)
 
     # With 1-step detachment, fast-channel decay rates receive zero task gradient
     model_1step = TinyRecursiveModel(vocab_size=12, bptt_window=1)
