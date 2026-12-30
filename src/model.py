@@ -38,13 +38,17 @@ class SpatialConvBlock(nn.Module):
         dim: int,
         channel_expansion: float = 2.0,
         axial_kernel: int = 0,
+        local_kernel: int = 5,
         use_global_attn: bool = True,
     ) -> None:
         super().__init__()
         if axial_kernel < 0 or (axial_kernel > 0 and axial_kernel % 2 == 0):
             raise ValueError(f"axial_kernel must be 0 or an odd positive integer, got {axial_kernel}")
+        if local_kernel < 1 or local_kernel % 2 == 0:
+            raise ValueError(f"local_kernel must be an odd positive integer, got {local_kernel}")
         channel_hidden = max(32, int(dim * channel_expansion))
         self.axial_kernel = axial_kernel
+        self.local_kernel = local_kernel
         self.use_global_attn = use_global_attn
 
         self.norm_spatial = RMSNorm(dim)
@@ -62,8 +66,10 @@ class SpatialConvBlock(nn.Module):
             nn.init.zeros_(self.dw_row.bias)
             nn.init.normal_(self.dw_col.weight, std=0.035)
         else:
-            self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
-            nn.init.normal_(self.dwconv.weight, std=0.05)
+            self.dwconv = nn.Conv2d(
+                dim, dim, kernel_size=local_kernel, padding=local_kernel // 2, groups=dim
+            )
+            nn.init.normal_(self.dwconv.weight, std=0.05 * (3.0 / local_kernel))
             if self.dwconv.bias is not None:
                 nn.init.zeros_(self.dwconv.bias)
             self.dw_row = None
@@ -125,13 +131,15 @@ class SpatialConvBlock(nn.Module):
 
 
 class ResolutionInvariantNet(nn.Module):
-    def __init__(self, dim: int, depth: int = 2) -> None:
+    def __init__(self, dim: int, depth: int = 2, local_kernel: int = 5) -> None:
         super().__init__()
+        self.local_kernel = local_kernel
         self.blocks = nn.ModuleList(
             [
                 SpatialConvBlock(
                     dim=dim,
                     axial_kernel=(7 if idx == depth - 1 else 0),
+                    local_kernel=local_kernel,
                     use_global_attn=(idx == 0),
                 )
                 for idx in range(depth)
@@ -159,6 +167,7 @@ class TinyRecursiveModel(nn.Module):
         alpha_jitter_std: float = 0.35,
         slow_dim: int | None = None,
         bptt_window: int = 3,
+        local_kernel: int = 5,
     ) -> None:
         super().__init__()
         if not (0.0 < ema_alpha_min <= ema_alpha_max < 1.0):
@@ -183,6 +192,7 @@ class TinyRecursiveModel(nn.Module):
         self.alpha_jitter_std = alpha_jitter_std
         self.slow_dim = resolved_slow_dim
         self.bptt_window = bptt_window
+        self.local_kernel = local_kernel
 
         # Log-spaced per-channel EMA rates from fast working-memory (index 0) to slow readout (index dim - 1)
         alpha_init = torch.exp(
@@ -196,7 +206,7 @@ class TinyRecursiveModel(nn.Module):
         self.in_proj_h = nn.Linear(dim, dim, bias=False)
         self.h_init = nn.Parameter(torch.randn(1, 1, 1, dim) * 0.02)
 
-        self.net = ResolutionInvariantNet(dim=dim, depth=depth)
+        self.net = ResolutionInvariantNet(dim=dim, depth=depth, local_kernel=local_kernel)
         self.out_head = nn.Linear(self.slow_dim, vocab_size)
         self.halt_head = nn.Linear(dim, 1)
 
