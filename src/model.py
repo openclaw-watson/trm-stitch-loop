@@ -39,6 +39,8 @@ class SpatialConvBlock(nn.Module):
         channel_expansion: float = 2.0,
         axial_kernel: int = 0,
         use_global_attn: bool = True,
+        row_proj: nn.Linear | None = None,
+        col_proj: nn.Linear | None = None,
     ) -> None:
         super().__init__()
         if axial_kernel < 0 or (axial_kernel > 0 and axial_kernel % 2 == 0):
@@ -69,11 +71,17 @@ class SpatialConvBlock(nn.Module):
             self.dw_row = None
             self.dw_col = None
 
-        # Lightweight resolution-invariant row/col summary projections
-        self.row_proj = nn.Linear(dim, dim, bias=False)
-        self.col_proj = nn.Linear(dim, dim, bias=False)
-        nn.init.normal_(self.row_proj.weight, std=0.02)
-        nn.init.normal_(self.col_proj.weight, std=0.02)
+        # Lightweight resolution-invariant row/col summary projections (optionally shared across blocks)
+        if row_proj is None:
+            self.row_proj = nn.Linear(dim, dim, bias=False)
+            nn.init.normal_(self.row_proj.weight, std=0.02)
+        else:
+            self.row_proj = row_proj
+        if col_proj is None:
+            self.col_proj = nn.Linear(dim, dim, bias=False)
+            nn.init.normal_(self.col_proj.weight, std=0.02)
+        else:
+            self.col_proj = col_proj
 
         # Gated scale-normalized global attention-pooling residual branch.
         # 4D gate shape (1, 1, 1, dim) broadcasts directly and receives weight decay so
@@ -127,12 +135,18 @@ class SpatialConvBlock(nn.Module):
 class ResolutionInvariantNet(nn.Module):
     def __init__(self, dim: int, depth: int = 2) -> None:
         super().__init__()
+        shared_row_proj = nn.Linear(dim, dim, bias=False)
+        shared_col_proj = nn.Linear(dim, dim, bias=False)
+        nn.init.normal_(shared_row_proj.weight, std=0.02)
+        nn.init.normal_(shared_col_proj.weight, std=0.02)
         self.blocks = nn.ModuleList(
             [
                 SpatialConvBlock(
                     dim=dim,
                     axial_kernel=(7 if idx == depth - 1 else 0),
                     use_global_attn=(idx == 0),
+                    row_proj=shared_row_proj,
+                    col_proj=shared_col_proj,
                 )
                 for idx in range(depth)
             ]
@@ -192,7 +206,6 @@ class TinyRecursiveModel(nn.Module):
 
         self.token_emb = nn.Embedding(vocab_size, dim)
         self.x_norm = RMSNorm(dim)
-        self.in_proj_x = nn.Linear(dim, dim, bias=False)
         self.in_proj_h = nn.Linear(dim, dim, bias=False)
         self.h_init = nn.Parameter(torch.randn(1, 1, 1, dim) * 0.02)
 
@@ -224,8 +237,8 @@ class TinyRecursiveModel(nn.Module):
         return torch.sigmoid(log_alpha)
 
     def _project_input(self, x_emb: torch.Tensor) -> torch.Tensor:
-        """Project normalized static token embeddings into the shared step input space."""
-        return self.in_proj_x(self.x_norm(x_emb))
+        """Normalize static token embeddings into the shared step input space."""
+        return self.x_norm(x_emb)
 
     def _strm_step_with_cand(
         self,
