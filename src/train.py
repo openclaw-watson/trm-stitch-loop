@@ -79,7 +79,7 @@ def train_model(
         ema_alpha_min=0.05,
         ema_alpha_max=0.85,
         alpha_jitter_std=0.35,
-        bptt_window=3,
+        bptt_window=6,
     ).to(device)
 
     optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
