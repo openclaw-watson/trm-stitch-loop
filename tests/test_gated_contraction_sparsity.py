@@ -181,6 +181,7 @@ def test_gated_replay_stays_zero_when_unsolved() -> None:
         vocab_size=6,
         train_budget_sec=5.0,
         seed=42,
+        max_train_samples=64,
     )
     assert meta["steps"] > 0
     assert meta["exact_ema_final"] == 0.0
