@@ -331,11 +331,15 @@ class TinyRecursiveModel(nn.Module):
         tail_start_step: int = 4,
         changed_weight_scale: float = 0.0,
         changed_weight_max: float = 5.0,
+        label_smoothing: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         """Deep supervision loss with gated fixed-point contraction, inverse-sparsity weighting, and halt supervision.
 
         Returns (loss, metrics_dict, final_detached_h).
         """
+        if not (0.0 <= label_smoothing < 1.0):
+            raise ValueError(f"Expected label_smoothing in [0.0, 1.0), got {label_smoothing}")
+        label_smoothing = float(label_smoothing)
         B = x.size(0)
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
@@ -390,12 +394,14 @@ class TinyRecursiveModel(nn.Module):
                     flat_logits.reshape(-1, self.vocab_size),
                     targets.reshape(-1),
                     reduction="none",
+                    label_smoothing=label_smoothing,
                 ).reshape(B, grid_h * grid_w)
                 ce_loss = (ce_per_cell * ce_cell_w).mean()
             else:
                 ce_loss = F.cross_entropy(
                     flat_logits.reshape(-1, self.vocab_size),
                     targets.reshape(-1),
+                    label_smoothing=label_smoothing,
                 )
 
             with torch.no_grad():
@@ -448,6 +454,7 @@ class TinyRecursiveModel(nn.Module):
         grid_h: int,
         grid_w: int,
         n_sup_steps: int | None = None,
+        label_smoothing: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Deep supervision loss across outer STRM steps."""
         loss, meta, _ = self.compute_loss_and_state(
@@ -456,6 +463,7 @@ class TinyRecursiveModel(nn.Module):
             grid_h=grid_h,
             grid_w=grid_w,
             n_sup_steps=n_sup_steps,
+            label_smoothing=label_smoothing,
         )
         return loss, meta
 

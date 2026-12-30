@@ -57,7 +57,11 @@ def train_model(
     train_budget_sec: float,
     seed: int = 42,
     max_train_samples: int | None = None,
+    label_smoothing: float = 0.03,
 ) -> tuple[TinyRecursiveModel, dict[str, Any]]:
+    if not (0.0 <= label_smoothing < 1.0):
+        raise ValueError(f"Expected label_smoothing in [0.0, 1.0), got {label_smoothing}")
+    label_smoothing = float(label_smoothing)
     torch.manual_seed(seed)
     device = torch.device("cpu")
 
@@ -195,6 +199,7 @@ def train_model(
                 tail_start_step=3,
                 changed_weight_scale=changed_weight_scale,
                 changed_weight_max=changed_weight_max,
+                label_smoothing=label_smoothing,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model_params, 1.0)
@@ -261,6 +266,7 @@ def train_model(
         "replay_batches": replay_batches,
         "fp_weight": fp_weight,
         "halt_weight": halt_weight,
+        "label_smoothing": label_smoothing,
         "num_train_samples": n_samples,
     }
     return model, meta
