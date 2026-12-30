@@ -75,6 +75,7 @@ def train_model(
         ema_alpha_min=0.05,
         ema_alpha_max=0.85,
         alpha_jitter_std=0.35,
+        bptt_window=3,
     ).to(device)
 
     optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
@@ -248,6 +249,7 @@ def train_model(
         "samples_seen": samples_seen,
         "max_train_samples": max_train_samples,
         "dim": model.dim,
+        "bptt_window": model.bptt_window,
         "batch_size": batch_size,
         "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
