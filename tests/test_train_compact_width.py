@@ -27,7 +27,7 @@ def test_decoupled_weight_decay_groups() -> None:
     model_128 = TinyRecursiveModel(vocab_size=5, dim=128, depth=2)
     param_count = sum(p.numel() for p in model.parameters())
     param_count_128 = sum(p.numel() for p in model_128.parameters())
-    assert param_count < 150_000
+    assert param_count < 160_000
     assert param_count < 0.6 * param_count_128
 
     optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)

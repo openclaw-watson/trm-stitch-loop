@@ -89,6 +89,12 @@ class SpatialConvBlock(nn.Module):
             self.global_attn_proj = None
             self.global_attn_gate = None
 
+        # Bottlenecked context-conditioned H/V reflection gate (zero-init output for step-0 parity)
+        self.flip_gate_down = nn.Linear(dim, 16, bias=False)
+        self.flip_gate_up = nn.Linear(16, 2 * dim, bias=False)
+        nn.init.normal_(self.flip_gate_down.weight, std=0.02)
+        nn.init.zeros_(self.flip_gate_up.weight)
+
         self.norm_channel = RMSNorm(dim)
         self.channel_mlp = nn.Sequential(
             nn.Linear(dim, channel_hidden),
@@ -118,7 +124,15 @@ class SpatialConvBlock(nn.Module):
             h_summary = torch.bmm(attn_weights.unsqueeze(1), h_flat)
             h_attn = self.global_attn_proj(h_summary).unsqueeze(1) * torch.tanh(self.global_attn_gate)
             h_row = h_row + h_attn
-        h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True))
+        ctx = h.mean(dim=(1, 2))
+        flip_gates = torch.tanh(self.flip_gate_up(F.silu(self.flip_gate_down(ctx))))
+        g_h, g_v = flip_gates.view(B, 1, 1, 2 * D).chunk(2, dim=-1)
+        h_global = (
+            h_row
+            + self.col_proj(h.mean(dim=1, keepdim=True))
+            + g_h * torch.flip(h, dims=(2,))
+            + g_v * torch.flip(h, dims=(1,))
+        )
         x = x + h_spatial + h_global
         x = x + self.channel_mlp(self.norm_channel(x))
         return x

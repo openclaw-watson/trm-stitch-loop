@@ -13,7 +13,7 @@ def test_resolution_invariant_net_axial_dwconv_configuration() -> None:
     model = TinyRecursiveModel(vocab_size=5, dim=96, depth=2)
     params = sum(p.numel() for p in model.parameters())
     assert params <= MAX_PARAMS, f"Expected params <= {MAX_PARAMS}, got {params}"
-    assert params < 150_000, f"Expected compact parameter count at dim=96, got {params}"
+    assert params < 160_000, f"Expected compact parameter count at dim=96, got {params}"
 
     # Block 0 retains 3x3 depthwise conv + global row/col projections
     b0 = model.net.blocks[0]
