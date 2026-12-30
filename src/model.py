@@ -38,12 +38,14 @@ class SpatialConvBlock(nn.Module):
         dim: int,
         channel_expansion: float = 2.0,
         axial_kernel: int = 0,
+        use_global_attn: bool = True,
     ) -> None:
         super().__init__()
         if axial_kernel < 0 or (axial_kernel > 0 and axial_kernel % 2 == 0):
             raise ValueError(f"axial_kernel must be 0 or an odd positive integer, got {axial_kernel}")
         channel_hidden = max(32, int(dim * channel_expansion))
         self.axial_kernel = axial_kernel
+        self.use_global_attn = use_global_attn
 
         self.norm_spatial = RMSNorm(dim)
         if axial_kernel > 1:
@@ -73,6 +75,20 @@ class SpatialConvBlock(nn.Module):
         nn.init.normal_(self.row_proj.weight, std=0.02)
         nn.init.normal_(self.col_proj.weight, std=0.02)
 
+        # Gated scale-normalized global attention-pooling residual branch.
+        # 4D gate shape (1, 1, 1, dim) broadcasts directly and receives weight decay so
+        # unused gates stay near zero during OOD extrapolation while opening on global-cue tasks.
+        if use_global_attn:
+            self.global_attn_score: nn.Linear | None = nn.Linear(dim, 1, bias=False)
+            self.global_attn_proj: nn.Linear | None = nn.Linear(dim, dim, bias=False)
+            self.global_attn_gate: nn.Parameter | None = nn.Parameter(torch.zeros(1, 1, 1, dim))
+            nn.init.normal_(self.global_attn_score.weight, std=0.02)
+            nn.init.normal_(self.global_attn_proj.weight, std=0.02)
+        else:
+            self.global_attn_score = None
+            self.global_attn_proj = None
+            self.global_attn_gate = None
+
         self.norm_channel = RMSNorm(dim)
         self.channel_mlp = nn.Sequential(
             nn.Linear(dim, channel_hidden),
@@ -82,6 +98,7 @@ class SpatialConvBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, H, W, D]
+        B, H, W, D = x.shape
         h = self.norm_spatial(x)
         h_nchw = h.permute(0, 3, 1, 2)
         if self.dw_row is not None and self.dw_col is not None:
@@ -89,7 +106,19 @@ class SpatialConvBlock(nn.Module):
         else:
             assert self.dwconv is not None
             h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
-        h_global = self.row_proj(h.mean(dim=2, keepdim=True)) + self.col_proj(h.mean(dim=1, keepdim=True))
+        h_row = self.row_proj(h.mean(dim=2, keepdim=True))
+        if (
+            self.global_attn_score is not None
+            and self.global_attn_proj is not None
+            and self.global_attn_gate is not None
+        ):
+            h_flat = h.reshape(B, H * W, D)
+            attn_logits = self.global_attn_score(h_flat).squeeze(-1) * math.log(max(2, H * W))
+            attn_weights = F.softmax(attn_logits, dim=-1)
+            h_summary = torch.bmm(attn_weights.unsqueeze(1), h_flat)
+            h_attn = self.global_attn_proj(h_summary).unsqueeze(1) * torch.tanh(self.global_attn_gate)
+            h_row = h_row + h_attn
+        h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True))
         x = x + h_spatial + h_global
         x = x + self.channel_mlp(self.norm_channel(x))
         return x
@@ -99,7 +128,14 @@ class ResolutionInvariantNet(nn.Module):
     def __init__(self, dim: int, depth: int = 2) -> None:
         super().__init__()
         self.blocks = nn.ModuleList(
-            [SpatialConvBlock(dim=dim, axial_kernel=(7 if idx == depth - 1 else 0)) for idx in range(depth)]
+            [
+                SpatialConvBlock(
+                    dim=dim,
+                    axial_kernel=(7 if idx == depth - 1 else 0),
+                    use_global_attn=(idx == 0),
+                )
+                for idx in range(depth)
+            ]
         )
         self.final_norm = RMSNorm(dim)
 
