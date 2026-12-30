@@ -69,9 +69,13 @@ class SpatialConvBlock(nn.Module):
             self.dw_row = None
             self.dw_col = None
 
-        # Lightweight resolution-invariant row/col summary projections
+        # Lightweight resolution-invariant row/col summary projections with 4D zero-init gates.
+        # 4D gate shape (1, 1, 1, dim) places both gates in the weight_decay group so unused
+        # global projections stay near zero during OOD extrapolation while opening when needed.
         self.row_proj = nn.Linear(dim, dim, bias=False)
         self.col_proj = nn.Linear(dim, dim, bias=False)
+        self.row_gate = nn.Parameter(torch.zeros(1, 1, 1, dim))
+        self.col_gate = nn.Parameter(torch.zeros(1, 1, 1, dim))
         nn.init.normal_(self.row_proj.weight, std=0.02)
         nn.init.normal_(self.col_proj.weight, std=0.02)
 
@@ -106,7 +110,7 @@ class SpatialConvBlock(nn.Module):
         else:
             assert self.dwconv is not None
             h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
-        h_row = self.row_proj(h.mean(dim=2, keepdim=True))
+        h_row = self.row_proj(h.mean(dim=2, keepdim=True)) * torch.tanh(self.row_gate)
         if (
             self.global_attn_score is not None
             and self.global_attn_proj is not None
@@ -118,7 +122,7 @@ class SpatialConvBlock(nn.Module):
             h_summary = torch.bmm(attn_weights.unsqueeze(1), h_flat)
             h_attn = self.global_attn_proj(h_summary).unsqueeze(1) * torch.tanh(self.global_attn_gate)
             h_row = h_row + h_attn
-        h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True))
+        h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True)) * torch.tanh(self.col_gate)
         x = x + h_spatial + h_global
         x = x + self.channel_mlp(self.norm_channel(x))
         return x
@@ -283,11 +287,18 @@ class TinyRecursiveModel(nn.Module):
         tail_start_step: int = 4,
         changed_weight_scale: float = 0.0,
         changed_weight_max: float = 5.0,
+        fresh_ce_start_step: int = 1,
+        label_smoothing: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         """Deep supervision loss with gated fixed-point contraction, inverse-sparsity weighting, and halt supervision.
 
         Returns (loss, metrics_dict, final_detached_h).
         """
+        if fresh_ce_start_step < 1:
+            raise ValueError(f"Expected fresh_ce_start_step >= 1, got {fresh_ce_start_step}")
+        if not (0.0 <= label_smoothing < 1.0):
+            raise ValueError(f"Expected 0.0 <= label_smoothing < 1.0, got {label_smoothing}")
+
         B = x.size(0)
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
@@ -295,6 +306,8 @@ class TinyRecursiveModel(nn.Module):
         x_proj = self._project_input(x_emb) if use_precomputed_step else None
         h = self.init_state(B, grid_h, grid_w, x.device) if init_h is None else init_h.detach()
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
+        effective_ce_start = min(steps, fresh_ce_start_step)
+        fresh_ce_scale = float(steps) / float(max(1, steps - effective_ce_start + 1))
 
         if is_replay is None:
             replay_mask = torch.zeros(B, dtype=torch.bool, device=x.device)
@@ -337,18 +350,21 @@ class TinyRecursiveModel(nn.Module):
             # do not interfere with 2D spatial reasoning representations in self.net.
             halt_logit = self.halt_head(h_next.detach().mean(dim=(1, 2))).squeeze(-1)
 
+            ce_per_cell = F.cross_entropy(
+                flat_logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+                reduction="none",
+                label_smoothing=label_smoothing,
+            ).reshape(B, grid_h * grid_w)
             if ce_cell_w is not None:
-                ce_per_cell = F.cross_entropy(
-                    flat_logits.reshape(-1, self.vocab_size),
-                    targets.reshape(-1),
-                    reduction="none",
-                ).reshape(B, grid_h * grid_w)
-                ce_loss = (ce_per_cell * ce_cell_w).mean()
-            else:
-                ce_loss = F.cross_entropy(
-                    flat_logits.reshape(-1, self.vocab_size),
-                    targets.reshape(-1),
-                )
+                ce_per_cell = ce_per_cell * ce_cell_w
+            fresh_w = fresh_ce_scale if step_idx >= effective_ce_start else 0.0
+            ce_item_w = torch.where(
+                replay_mask,
+                ce_per_cell.new_ones(B),
+                ce_per_cell.new_full((B,), fresh_w),
+            )
+            ce_loss = (ce_per_cell.mean(dim=1) * ce_item_w).mean()
 
             with torch.no_grad():
                 preds = flat_logits.argmax(dim=-1)

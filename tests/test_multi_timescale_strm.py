@@ -422,7 +422,7 @@ def test_predict_batch_resolution_invariance_step_budgets() -> None:
     model = TinyRecursiveModel(vocab_size=12, dim=32, depth=1)
     model.eval()
 
-    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 24)):
+    for grid_h, grid_w, expected_max_steps in ((8, 8, 36), (9, 9, 36), (15, 15, 36)):
         x = torch.randint(0, 12, (3, grid_h * grid_w))
         preds, meta = predict_batch(model, x, grid_h=grid_h, grid_w=grid_w, batch_size=2)
         assert preds.shape == (3, grid_h * grid_w)

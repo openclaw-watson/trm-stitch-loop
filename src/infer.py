@@ -22,9 +22,9 @@ def predict_batch(
     preds_all: list[torch.Tensor] = []
     exit_all: list[torch.Tensor] = []
 
-    # Allow 36 steps on compact grids (<= 100 cells) for slow-channel convergence,
-    # while capping larger grids (> 100 cells) at 24 steps to guard against OOD late-step drift.
-    max_steps = 36 if grid_h * grid_w <= 100 else 24
+    # Use a uniform 36-step inference cap across all grid sizes so delayed trajectories
+    # on larger grids can finish propagating before hitting the step limit.
+    max_steps = 36
     min_steps = 3
     patience = 2
     conf_threshold = 0.70

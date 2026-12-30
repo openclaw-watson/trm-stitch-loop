@@ -104,6 +104,8 @@ def train_model(
     halt_weight = 0.5
     changed_weight_max = 1.0
     changed_weight_scale = 0.0
+    fresh_ce_start_step = model.bptt_window + 1
+    label_smoothing = 0.0
 
     replay_x = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
     replay_y = torch.empty((replay_capacity, seq_len), dtype=torch.long, device=device)
@@ -195,6 +197,8 @@ def train_model(
                 tail_start_step=3,
                 changed_weight_scale=changed_weight_scale,
                 changed_weight_max=changed_weight_max,
+                fresh_ce_start_step=fresh_ce_start_step,
+                label_smoothing=label_smoothing,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model_params, 1.0)
@@ -261,6 +265,8 @@ def train_model(
         "replay_batches": replay_batches,
         "fp_weight": fp_weight,
         "halt_weight": halt_weight,
+        "fresh_ce_start_step": fresh_ce_start_step,
+        "label_smoothing": label_smoothing,
         "num_train_samples": n_samples,
     }
     return model, meta
