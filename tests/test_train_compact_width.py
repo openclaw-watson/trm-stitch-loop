@@ -9,13 +9,15 @@ def test_compute_batch_size_area_adaptive() -> None:
     pytest.importorskip("torch")
     from src.train import _compute_batch_size
 
-    assert _compute_batch_size(15, 15) == 16
+    assert _compute_batch_size(15, 15) == 12
     assert _compute_batch_size(9, 9) == 16
     assert _compute_batch_size(8, 8) == 16
-    assert _compute_batch_size(12, 12) == 16
+    assert _compute_batch_size(12, 12) == 12
+    # Intermediate grid size scales smoothly inside [12, 16]
+    assert _compute_batch_size(11, 11) == 14
     # Clamps cleanly at extremes
     assert _compute_batch_size(4, 4) == 16
-    assert _compute_batch_size(25, 25) == 16
+    assert _compute_batch_size(25, 25) == 12
 
 
 def test_decoupled_weight_decay_groups() -> None:
@@ -71,7 +73,7 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     torch = pytest.importorskip("torch")
     from src.train import train_model
 
-    # 15x15 -> batch_size=16, dim=96 (32 samples -> 2 optimizer steps)
+    # 15x15 -> batch_size=12, dim=96 (32 samples -> 3 optimizer steps: 12 + 12 + 8)
     x15 = torch.randint(0, 5, (32, 225))
     y15 = torch.randint(0, 5, (32, 225))
     model15, meta15 = train_model(
@@ -79,8 +81,8 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     )
     assert model15.dim == 96
     assert meta15["dim"] == 96
-    assert meta15["batch_size"] == 16
-    assert meta15["steps"] == 2
+    assert meta15["batch_size"] == 12
+    assert meta15["steps"] == 3
     assert meta15["samples_seen"] == 32
 
     # 9x9 -> batch_size=16, dim=96 (32 samples -> 2 optimizer steps)
@@ -94,3 +96,22 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     assert meta9["batch_size"] == 16
     assert meta9["steps"] == 2
     assert meta9["samples_seen"] == 32
+
+
+def test_train_model_deterministic_steps_and_loss() -> None:
+    torch = pytest.importorskip("torch")
+    from src.train import train_model
+
+    g = torch.Generator().manual_seed(123)
+    x15 = torch.randint(0, 5, (36, 225), generator=g)
+    y15 = torch.randint(0, 5, (36, 225), generator=g)
+    _, meta_a = train_model(
+        x15, y15, grid_h=15, grid_w=15, vocab_size=5, train_budget_sec=30.0, seed=42, max_train_samples=36
+    )
+    _, meta_b = train_model(
+        x15, y15, grid_h=15, grid_w=15, vocab_size=5, train_budget_sec=30.0, seed=42, max_train_samples=36
+    )
+    assert meta_a["batch_size"] == 12
+    assert meta_a["steps"] == 3
+    assert meta_a["samples_seen"] == 36
+    assert meta_a == meta_b
