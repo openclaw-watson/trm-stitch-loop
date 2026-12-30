@@ -122,6 +122,7 @@ class TinyRecursiveModel(nn.Module):
         ema_alpha_max: float = 0.85,
         alpha_jitter_std: float = 0.35,
         slow_dim: int | None = None,
+        bptt_window: int = 3,
     ) -> None:
         super().__init__()
         if not (0.0 < ema_alpha_min <= ema_alpha_max < 1.0):
@@ -130,6 +131,8 @@ class TinyRecursiveModel(nn.Module):
             )
         if alpha_jitter_std < 0.0:
             raise ValueError(f"Expected alpha_jitter_std >= 0, got {alpha_jitter_std}")
+        if bptt_window < 1:
+            raise ValueError(f"Expected bptt_window >= 1, got {bptt_window}")
 
         resolved_slow_dim = max(1, dim // 2) if slow_dim is None else slow_dim
         if not (0 < resolved_slow_dim <= dim):
@@ -143,6 +146,7 @@ class TinyRecursiveModel(nn.Module):
         self.ema_alpha_max = ema_alpha_max
         self.alpha_jitter_std = alpha_jitter_std
         self.slow_dim = resolved_slow_dim
+        self.bptt_window = bptt_window
 
         # Log-spaced per-channel EMA rates from fast working-memory (index 0) to slow readout (index dim - 1)
         alpha_init = torch.exp(
@@ -283,7 +287,10 @@ class TinyRecursiveModel(nn.Module):
         last_logits = None
 
         for step_idx in range(1, steps + 1):
-            h_prev = h.detach()
+            if step_idx > 1 and (step_idx - 1) % self.bptt_window == 0:
+                h_prev = h.detach()
+            else:
+                h_prev = h
             if use_precomputed_step:
                 h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev, x_proj=x_proj)
             else:
@@ -326,7 +333,7 @@ class TinyRecursiveModel(nn.Module):
             # only on fully solved grids or on already-correct changed cells during tail/replayed steps.
             # Unchanged cells on unsolved grids are never contracted so spatial signals can propagate.
             if fp_weight > 0.0:
-                cell_drift = (h_cand - h_prev).pow(2).mean(dim=-1).reshape(B, grid_h * grid_w)
+                cell_drift = (h_cand - h_prev.detach()).pow(2).mean(dim=-1).reshape(B, grid_h * grid_w)
                 tail_mask = is_tail.float().unsqueeze(1)  # (B, 1)
                 fp_cell_w = torch.maximum(exact_ok.unsqueeze(1), cell_ok * changed_mask * tail_mask)
                 if fp_unsolved_scale > 0.0:
@@ -336,7 +343,7 @@ class TinyRecursiveModel(nn.Module):
                 total_fp = total_fp + fp_loss.detach()
 
             total_loss = total_loss + step_loss
-            h = h_next.detach()
+            h = h_next
             last_logits = flat_logits
 
         assert last_logits is not None
@@ -348,7 +355,7 @@ class TinyRecursiveModel(nn.Module):
             "train_halt_loss": float((total_halt / steps).item()),
             "changed_cell_weight": eff_changed_w,
         }
-        return total_loss / steps, meta, h
+        return total_loss / steps, meta, h.detach()
 
     def compute_loss(
         self,

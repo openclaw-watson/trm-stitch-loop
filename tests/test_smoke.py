@@ -58,3 +58,53 @@ def test_model_ood_resolution_invariance_smoke() -> None:
     preds, exits = model.predict(x_ood, grid_h=15, grid_w=15, max_steps=4, min_steps=2)
     assert preds.shape == (3, 225)
     assert exits.shape == (3,)
+
+
+def test_chunked_bptt_fast_channel_and_h_init_grad_flow() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import TinyRecursiveModel
+
+    with pytest.raises(ValueError, match="bptt_window"):
+        TinyRecursiveModel(vocab_size=12, bptt_window=0)
+    with pytest.raises(ValueError, match="bptt_window"):
+        TinyRecursiveModel(vocab_size=12, bptt_window=-2)
+
+    torch.manual_seed(0)
+    model = TinyRecursiveModel(vocab_size=12)
+    assert model.bptt_window == 3
+    assert model.slow_dim == 64
+
+    x = torch.randint(0, 12, (4, 81))
+    y = torch.randint(0, 12, (4, 81))
+
+    loss, _ = model.compute_loss(x, y, grid_h=9, grid_w=9)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    assert model.log_alpha_c.grad is not None
+    assert torch.isfinite(model.log_alpha_c.grad).all()
+    assert model.log_alpha_c.grad[:64].norm().item() > 0.0
+    assert model.h_init.grad is not None
+    assert torch.isfinite(model.h_init.grad).all()
+    assert model.h_init.grad.norm().item() > 0.0
+
+    # With 1-step detachment, fast-channel decay rates receive zero task gradient
+    model_1step = TinyRecursiveModel(vocab_size=12, bptt_window=1)
+    loss_1step, _ = model_1step.compute_loss(x, y, grid_h=9, grid_w=9)
+    loss_1step.backward()
+    assert model_1step.log_alpha_c.grad is not None
+    assert model_1step.log_alpha_c.grad[:64].norm().item() == 0.0
+
+    # Replayed init_h stays detached and compute_loss_and_state returns detached final_h
+    model.zero_grad(set_to_none=True)
+    replay_h = torch.randn(4, 9, 9, model.dim, requires_grad=True)
+    loss_rep, _, final_h = model.compute_loss_and_state(
+        x, y, grid_h=9, grid_w=9, init_h=replay_h, fp_weight=0.20
+    )
+    assert not final_h.requires_grad
+    loss_rep.backward()
+    assert model.h_init.grad is None
+    assert replay_h.grad is None
+    assert model.log_alpha_c.grad is not None
+    assert model.log_alpha_c.grad[:64].norm().item() > 0.0
+
