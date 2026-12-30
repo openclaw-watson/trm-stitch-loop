@@ -30,11 +30,13 @@ def predict_batch(
     conf_threshold = 0.70
     fallback_patience = 6
     track_peak_conf = True
+    peak_patience = 7
 
     early_halt_total = 0.0
     halt_head_total = 0.0
     conf_total = 0.0
     peak_restore_total = 0.0
+    peak_halt_total = 0.0
 
     for i in range(0, x.size(0), batch_size):
         bx = x[i : i + batch_size]
@@ -48,6 +50,7 @@ def predict_batch(
             conf_threshold=conf_threshold,
             fallback_patience=fallback_patience,
             track_peak_conf=track_peak_conf,
+            peak_patience=peak_patience,
             return_stats=True,
         )
         preds_all.append(preds)
@@ -56,6 +59,7 @@ def predict_batch(
         halt_head_total += stats["halt_head_trigger_count"]
         conf_total += stats["conf_trigger_count"]
         peak_restore_total += stats["peak_restore_count"]
+        peak_halt_total += stats["peak_halt_count"]
 
     n_total = max(1, x.size(0))
     preds_cat = torch.cat(preds_all, dim=0) if preds_all else torch.empty_like(x)
@@ -67,11 +71,13 @@ def predict_batch(
         "fallback_patience": fallback_patience,
         "conf_threshold": conf_threshold,
         "track_peak_conf": track_peak_conf,
+        "peak_patience": peak_patience,
         "min_steps": min_steps,
         "max_steps": max_steps,
         "early_halt_rate": round(early_halt_total / n_total, 4),
         "halt_head_trigger_rate": round(halt_head_total / n_total, 4),
         "conf_trigger_rate": round(conf_total / n_total, 4),
         "peak_restore_rate": round(peak_restore_total / n_total, 4),
+        "peak_halt_rate": round(peak_halt_total / n_total, 4),
     }
     return preds_cat, meta

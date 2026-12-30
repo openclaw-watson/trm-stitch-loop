@@ -430,9 +430,11 @@ def test_predict_batch_resolution_invariance_step_budgets() -> None:
         assert meta["conf_threshold"] == pytest.approx(0.70)
         assert meta["fallback_patience"] == 6
         assert meta["track_peak_conf"] is True
+        assert meta["peak_patience"] == 7
         assert 0.0 <= meta["early_halt_rate"] <= 1.0
         assert 0.0 <= meta["conf_trigger_rate"] <= meta["early_halt_rate"] + 1e-9
         assert 0.0 <= meta["peak_restore_rate"] <= 1.0
+        assert 0.0 <= meta["peak_halt_rate"] <= meta["early_halt_rate"] + 1e-9
         assert meta["min_steps"] <= meta["mean_exit_steps"] <= meta["max_steps"]
 
 
@@ -536,6 +538,179 @@ def test_peak_confidence_drift_guard() -> None:
     assert stats["peak_restore_count"] == 2.0
     # Single-pass softmax reuse: called once per step for steps 3..9 (7 calls total, never duplicated for conf_gate)
     assert softmax_calls == 7
+
+
+def test_peak_patience_staleness_exit_gate() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    import src.model as model_module
+    from src.model import TinyRecursiveModel
+
+    class PeakPatienceControlledModel(TinyRecursiveModel):
+        """Scripted per-item trajectory to verify peak-staleness exit, rollback, and compaction."""
+
+        def __init__(self, vocab_size: int = 4) -> None:
+            super().__init__(vocab_size=vocab_size, dim=16, depth=1)
+            self._step_counter = 0
+            self.active_batch_sizes: list[int] = []
+
+        def init_state(self, batch_size: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
+            state = torch.zeros(batch_size, grid_h, grid_w, self.dim, device=device)
+            for idx in range(batch_size):
+                state[idx, :, :, 0] = float(idx)
+            return state
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            self._step_counter += 1
+            step = self._step_counter
+            bsz, grid_h, grid_w, _ = x_emb.shape
+            self.active_batch_sizes.append(bsz)
+            logits = torch.zeros(bsz, grid_h, grid_w, self.vocab_size, device=x_emb.device)
+            puzzle_ids = h[:, 0, 0, 0].long().tolist()
+
+            for row, pid in enumerate(puzzle_ids):
+                if pid == 0:
+                    # Item 0: peaks at step 4 (tok=1, amp=3.0), then oscillates with low amp=0.3.
+                    # With peak_patience=3, exits at step 4 + 3 = 7 and restores tok=1.
+                    if step == 4:
+                        tok, amp = 1, 3.0
+                    else:
+                        tok, amp = (step % 2) + 2, 0.3
+                elif pid == 1:
+                    # Item 1: peaks at step 3 (tok=2, amp=1.5), then stabilizes at tok=3 (amp=0.4) from step 4.
+                    # With fallback_patience=6 and peak_patience=3, hits peak_stale_gate at step 3 + 3 = 6
+                    # before fallback_patience (which would be step 10), and restores tok=2.
+                    if step == 3:
+                        tok, amp = 2, 1.5
+                    else:
+                        tok, amp = 3, 0.4
+                elif pid == 2:
+                    # Item 2: stabilizes immediately at tok=1 with high confidence (amp=5.0 -> > 0.96 >= 0.70)
+                    # -> exits via conf_gate at step 3 with tok=1 (no rollback, no peak_halt_count).
+                    tok, amp = 1, 5.0
+                else:
+                    # Item 3: oscillates but confidence rises monotonically up to max_steps=10
+                    # -> never stale, runs to step 10, keeps final prediction (tok=1).
+                    tok = 1 if step == 10 else (step % 2) + 2
+                    amp = 0.2 * step
+                logits[row, :, :, tok] = amp
+
+            halt_logit = torch.full((bsz,), -10.0, device=x_emb.device)
+            return h.detach(), logits, halt_logit
+
+    x = torch.zeros(4, 16, dtype=torch.long)
+
+    # 1. Peak-staleness exit, rollback, active-batch compaction, and single-pass softmax reuse
+    model = PeakPatienceControlledModel(vocab_size=4)
+    model.eval()
+
+    softmax_calls = 0
+    orig_softmax = F.softmax
+
+    def counting_softmax(inp: torch.Tensor, *args, **kwargs):
+        nonlocal softmax_calls
+        softmax_calls += 1
+        return orig_softmax(inp, *args, **kwargs)
+
+    orig_mod_softmax = model_module.F.softmax
+    model_module.F.softmax = counting_softmax
+    try:
+        preds, exits, stats = model.predict(
+            x,
+            grid_h=4,
+            grid_w=4,
+            max_steps=10,
+            min_steps=3,
+            patience=2,
+            conf_threshold=0.70,
+            fallback_patience=6,
+            track_peak_conf=True,
+            peak_patience=3,
+            return_stats=True,
+        )
+    finally:
+        model_module.F.softmax = orig_mod_softmax
+
+    assert exits.tolist() == [7, 6, 3, 10]
+    assert torch.all(preds[0] == 1), "Expected peak-stale item 0 to restore peak prediction"
+    assert torch.all(preds[1] == 2), "Expected peak-stale item 1 to restore peak prediction"
+    assert torch.all(preds[2] == 1), "Expected confident early-exit item 2 to keep its exit prediction"
+    assert torch.all(preds[3] == 1), "Expected monotonically rising item 3 to keep final step prediction"
+    assert stats["early_halt_count"] == 3.0
+    assert stats["conf_trigger_count"] == 1.0
+    assert stats["peak_halt_count"] == 2.0
+    assert stats["peak_restore_count"] == 2.0
+    # Active-batch compaction: 4 active for steps 1..3, 3 active for steps 4..6, 2 active at step 7, 1 active for steps 8..10
+    assert model.active_batch_sizes == [4, 4, 4, 3, 3, 3, 2, 1, 1, 1]
+    # Single-pass softmax reuse: called once per step for steps 3..10 (8 calls total)
+    assert softmax_calls == 8
+
+    # 2. Backward compatibility when peak_patience=None
+    model_none = PeakPatienceControlledModel(vocab_size=4)
+    model_none.eval()
+    preds_none, exits_none, stats_none = model_none.predict(
+        x,
+        grid_h=4,
+        grid_w=4,
+        max_steps=10,
+        min_steps=3,
+        patience=2,
+        conf_threshold=0.70,
+        fallback_patience=6,
+        track_peak_conf=True,
+        peak_patience=None,
+        return_stats=True,
+    )
+    assert exits_none.tolist() == [10, 10, 3, 10]
+    assert torch.all(preds_none[0] == 1)
+    assert torch.all(preds_none[1] == 2)
+    assert stats_none["peak_halt_count"] == 0.0
+    assert stats_none["peak_restore_count"] == 2.0
+    assert model_none.active_batch_sizes == [4, 4, 4, 3, 3, 3, 3, 3, 3, 3]
+
+    # 3. No-op when track_peak_conf=False even if peak_patience is provided
+    model_no_track = PeakPatienceControlledModel(vocab_size=4)
+    model_no_track.eval()
+    _, exits_no_track, stats_no_track = model_no_track.predict(
+        x,
+        grid_h=4,
+        grid_w=4,
+        max_steps=10,
+        min_steps=3,
+        patience=2,
+        conf_threshold=0.70,
+        fallback_patience=6,
+        track_peak_conf=False,
+        peak_patience=3,
+        return_stats=True,
+    )
+    assert exits_no_track.tolist() == [10, 10, 3, 10]
+    assert stats_no_track["peak_halt_count"] == 0.0
+
+    # 4. Empty batch returns peak_halt_count=0.0 in stats
+    empty_x = torch.zeros(0, 16, dtype=torch.long)
+    empty_preds, empty_exits, empty_stats = model.predict(
+        empty_x,
+        grid_h=4,
+        grid_w=4,
+        track_peak_conf=True,
+        peak_patience=3,
+        return_stats=True,
+    )
+    assert empty_preds.shape == (0, 16)
+    assert empty_exits.shape == (0,)
+    assert empty_stats["peak_halt_count"] == 0.0
+
+    # 5. Invalid peak_patience raises ValueError
+    with pytest.raises(ValueError, match="peak_patience"):
+        model.predict(x, grid_h=4, grid_w=4, peak_patience=0)
+    with pytest.raises(ValueError, match="peak_patience"):
+        model.predict(x, grid_h=4, grid_w=4, peak_patience=-2)
+
 
 
 

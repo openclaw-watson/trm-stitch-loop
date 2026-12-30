@@ -389,6 +389,7 @@ class TinyRecursiveModel(nn.Module):
         conf_threshold: float | None = None,
         fallback_patience: int | None = 6,
         track_peak_conf: bool = False,
+        peak_patience: int | None = None,
         return_stats: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
         """Resolution-invariant iterative refinement with stability halting, peak-confidence drift guard, and active-item compaction."""
@@ -397,6 +398,8 @@ class TinyRecursiveModel(nn.Module):
             raise ValueError(f"Expected patience >= 1, got {patience}")
         if fallback_patience is not None and fallback_patience < 1:
             raise ValueError(f"Expected fallback_patience >= 1, got {fallback_patience}")
+        if peak_patience is not None and peak_patience < 1:
+            raise ValueError(f"Expected peak_patience >= 1, got {peak_patience}")
 
         B = x.size(0)
         device = x.device
@@ -410,6 +413,7 @@ class TinyRecursiveModel(nn.Module):
                     "halt_head_trigger_count": 0.0,
                     "conf_trigger_count": 0.0,
                     "peak_restore_count": 0.0,
+                    "peak_halt_count": 0.0,
                 }
             return final_preds, exit_steps
 
@@ -434,6 +438,7 @@ class TinyRecursiveModel(nn.Module):
         halt_head_trigger_count = 0
         conf_trigger_count = 0
         peak_restore_count = 0
+        peak_halt_count = 0
         preds = final_preds
 
         for step in range(1, max_steps + 1):
@@ -473,7 +478,13 @@ class TinyRecursiveModel(nn.Module):
                 else:
                     fallback_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
 
-                if is_stable.any() or fallback_gate.any():
+                if track_peak_conf and peak_patience is not None:
+                    assert best_step is not None
+                    peak_stale_gate = (best_step[active_idx] > 0) & ((step - best_step[active_idx]) >= peak_patience)
+                else:
+                    peak_stale_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
+
+                if is_stable.any() or fallback_gate.any() or peak_stale_gate.any():
                     use_gate = (halt_threshold is not None) or (conf_threshold is not None)
                     halt_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
                     conf_gate = torch.zeros(n_active, dtype=torch.bool, device=device)
@@ -492,18 +503,20 @@ class TinyRecursiveModel(nn.Module):
                                 conf_gate[is_stable] = min_cell_conf >= conf_threshold
 
                         confident_halt = is_stable & (halt_gate | conf_gate)
-                        newly_halted = confident_halt | fallback_gate
+                        newly_halted = confident_halt | fallback_gate | peak_stale_gate
                     else:
                         confident_halt = is_stable
-                        newly_halted = is_stable | fallback_gate
+                        newly_halted = is_stable | fallback_gate | peak_stale_gate
 
                     if newly_halted.any():
                         halted_global = active_idx[newly_halted]
                         halted_preds = preds[newly_halted]
                         if track_peak_conf:
                             assert best_preds is not None and best_step is not None
-                            fallback_only = fallback_gate[newly_halted] & (~confident_halt[newly_halted])
-                            use_peak = fallback_only & (best_step[halted_global] > 0)
+                            non_confident_halt = (fallback_gate[newly_halted] | peak_stale_gate[newly_halted]) & (
+                                ~confident_halt[newly_halted]
+                            )
+                            use_peak = non_confident_halt & (best_step[halted_global] > 0)
                             if use_peak.any():
                                 halted_preds = halted_preds.clone()
                                 halted_preds[use_peak] = best_preds[halted_global[use_peak]]
@@ -516,6 +529,7 @@ class TinyRecursiveModel(nn.Module):
                         early_halt_count += int(newly_halted.sum().item())
                         halt_head_trigger_count += int((newly_halted & halt_gate).sum().item())
                         conf_trigger_count += int((newly_halted & conf_gate).sum().item())
+                        peak_halt_count += int((newly_halted & peak_stale_gate & (~confident_halt)).sum().item())
 
                         keep = ~newly_halted
                         if not keep.any():
@@ -548,6 +562,7 @@ class TinyRecursiveModel(nn.Module):
                 "halt_head_trigger_count": float(halt_head_trigger_count),
                 "conf_trigger_count": float(conf_trigger_count),
                 "peak_restore_count": float(peak_restore_count),
+                "peak_halt_count": float(peak_halt_count),
             }
             return final_preds, exit_steps, stats
         return final_preds, exit_steps
