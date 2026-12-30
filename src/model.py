@@ -151,6 +151,9 @@ class TinyRecursiveModel(nn.Module):
         self.log_alpha_c = nn.Parameter(torch.logit(alpha_init))
 
         self.token_emb = nn.Embedding(vocab_size, dim)
+        self.x_norm = RMSNorm(dim)
+        self.in_proj_x = nn.Linear(dim, dim, bias=False)
+        self.in_proj_h = nn.Linear(dim, dim, bias=False)
         self.h_init = nn.Parameter(torch.randn(1, 1, 1, dim) * 0.02)
 
         self.net = ResolutionInvariantNet(dim=dim, depth=depth)
@@ -180,29 +183,47 @@ class TinyRecursiveModel(nn.Module):
             log_alpha = log_alpha + jitter
         return torch.sigmoid(log_alpha)
 
+    def _project_input(self, x_emb: torch.Tensor) -> torch.Tensor:
+        """Project normalized static token embeddings into the shared step input space."""
+        return self.in_proj_x(self.x_norm(x_emb))
+
     def _strm_step_with_cand(
         self,
         x_emb: torch.Tensor,
         h: torch.Tensor,
+        x_proj: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one STRM single-state EMA update and return (h_next, h_cand)."""
         alpha = self._sample_alpha(x_emb)
-        h_cand = self.net(x_emb + h)
+        x_in = self._project_input(x_emb) if x_proj is None else x_proj
+        h_cand = self.net(x_in + self.in_proj_h(h))
         h_next = (1.0 - alpha) * h + alpha * h_cand
         return h_next, h_cand
 
-    def strm_step(self, x_emb: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    def strm_step(
+        self,
+        x_emb: torch.Tensor,
+        h: torch.Tensor,
+        x_proj: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Run one STRM single-state EMA update."""
-        h_next, _ = self._strm_step_with_cand(x_emb, h)
+        if x_proj is None:
+            h_next, _ = self._strm_step_with_cand(x_emb, h)
+        else:
+            h_next, _ = self._strm_step_with_cand(x_emb, h, x_proj=x_proj)
         return h_next
 
     def forward_step(
         self,
         x_emb: torch.Tensor,
         h: torch.Tensor,
+        x_proj: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one supervision step on [B, H, W, D] tensors."""
-        h = self.strm_step(x_emb, h)
+        if x_proj is None:
+            h = self.strm_step(x_emb, h)
+        else:
+            h = self.strm_step(x_emb, h, x_proj=x_proj)
         logits = self.out_head(self._slow_channels(h))  # [B, H, W, V]
         halt_logit = self.halt_head(h.mean(dim=(1, 2))).squeeze(-1)  # [B]
         return h.detach(), logits, halt_logit
@@ -230,6 +251,8 @@ class TinyRecursiveModel(nn.Module):
         B = x.size(0)
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
+        use_precomputed_step = type(self)._strm_step_with_cand is TinyRecursiveModel._strm_step_with_cand
+        x_proj = self._project_input(x_emb) if use_precomputed_step else None
         h = self.init_state(B, grid_h, grid_w, x.device) if init_h is None else init_h.detach()
         steps = self.n_sup_steps if n_sup_steps is None else n_sup_steps
 
@@ -261,7 +284,10 @@ class TinyRecursiveModel(nn.Module):
 
         for step_idx in range(1, steps + 1):
             h_prev = h.detach()
-            h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev)
+            if use_precomputed_step:
+                h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev, x_proj=x_proj)
+            else:
+                h_next, h_cand = self._strm_step_with_cand(x_emb, h_prev)
             logits = self.out_head(self._slow_channels(h_next))  # [B, H, W, V]
             flat_logits = logits.reshape(B, grid_h * grid_w, self.vocab_size)
             # Detach h_next for halt_head so spatially uniform halt gradients
@@ -382,6 +408,12 @@ class TinyRecursiveModel(nn.Module):
 
         x_2d = x.view(B, grid_h, grid_w)
         x_emb = self.token_emb(x_2d)
+        use_precomputed_step = (
+            type(self).forward_step is TinyRecursiveModel.forward_step
+            and type(self).strm_step is TinyRecursiveModel.strm_step
+            and type(self)._strm_step_with_cand is TinyRecursiveModel._strm_step_with_cand
+        )
+        x_proj = self._project_input(x_emb) if use_precomputed_step else None
         h = self.init_state(B, grid_h, grid_w, device)
         active_idx = torch.arange(B, device=device)
         prev_preds: torch.Tensor | None = None
@@ -398,7 +430,10 @@ class TinyRecursiveModel(nn.Module):
         preds = final_preds
 
         for step in range(1, max_steps + 1):
-            h, logits, halt_logit = self.forward_step(x_emb, h)
+            if use_precomputed_step:
+                h, logits, halt_logit = self.forward_step(x_emb, h, x_proj=x_proj)
+            else:
+                h, logits, halt_logit = self.forward_step(x_emb, h)
             flat_logits = logits.reshape(active_idx.size(0), grid_h * grid_w, self.vocab_size)
             preds = flat_logits.argmax(dim=-1)
 
@@ -481,6 +516,8 @@ class TinyRecursiveModel(nn.Module):
                             break
                         active_idx = active_idx[keep]
                         x_emb = x_emb[keep]
+                        if x_proj is not None:
+                            x_proj = x_proj[keep]
                         h = h[keep]
                         prev_preds = prev_preds[keep]
                         stable_count = stable_count[keep]
