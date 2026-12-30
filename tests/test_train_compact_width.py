@@ -78,7 +78,9 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
         x15, y15, grid_h=15, grid_w=15, vocab_size=5, train_budget_sec=30.0, seed=7, max_train_samples=32
     )
     assert model15.dim == 96
+    assert model15.bptt_window == 6
     assert meta15["dim"] == 96
+    assert meta15["bptt_window"] == 6
     assert meta15["batch_size"] == 16
     assert meta15["steps"] == 2
     assert meta15["samples_seen"] == 32
@@ -90,7 +92,9 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
         x9, y9, grid_h=9, grid_w=9, vocab_size=10, train_budget_sec=30.0, seed=7, max_train_samples=32
     )
     assert model9.dim == 96
+    assert model9.bptt_window == 6
     assert meta9["dim"] == 96
+    assert meta9["bptt_window"] == 6
     assert meta9["batch_size"] == 16
     assert meta9["steps"] == 2
     assert meta9["samples_seen"] == 32
