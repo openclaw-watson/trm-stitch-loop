@@ -30,8 +30,23 @@ class RMSNorm(nn.Module):
         return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
 
 
+class SwiGLU(nn.Module):
+    """Fused SwiGLU channel feed-forward module with multiplicative gating."""
+
+    def __init__(self, dim: int, hidden_dim: int, bias: bool = True) -> None:
+        super().__init__()
+        self.dim = dim
+        self.hidden_dim = hidden_dim
+        self.w_gate_val = nn.Linear(dim, 2 * hidden_dim, bias=bias)
+        self.w_out = nn.Linear(hidden_dim, dim, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, val = self.w_gate_val(x).chunk(2, dim=-1)
+        return self.w_out(F.silu(gate) * val)
+
+
 class SpatialConvBlock(nn.Module):
-    """Resolution-invariant 2D spatial block: local/axial depthwise conv + row/col global proj + channel MLP."""
+    """Resolution-invariant 2D spatial block: local/axial depthwise conv + row/col global proj + SwiGLU channel MLP."""
 
     def __init__(
         self,
@@ -42,7 +57,7 @@ class SpatialConvBlock(nn.Module):
         super().__init__()
         if axial_kernel < 0 or (axial_kernel > 0 and axial_kernel % 2 == 0):
             raise ValueError(f"axial_kernel must be 0 or an odd positive integer, got {axial_kernel}")
-        channel_hidden = max(32, int(dim * channel_expansion))
+        glu_hidden = max(32, int(round(dim * channel_expansion * 2 / 3)))
         self.axial_kernel = axial_kernel
 
         self.norm_spatial = RMSNorm(dim)
@@ -74,11 +89,7 @@ class SpatialConvBlock(nn.Module):
         nn.init.normal_(self.col_proj.weight, std=0.02)
 
         self.norm_channel = RMSNorm(dim)
-        self.channel_mlp = nn.Sequential(
-            nn.Linear(dim, channel_hidden),
-            nn.GELU(),
-            nn.Linear(channel_hidden, dim),
-        )
+        self.channel_mlp = SwiGLU(dim=dim, hidden_dim=glu_hidden, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, H, W, D]
