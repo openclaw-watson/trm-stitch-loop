@@ -251,3 +251,188 @@ def test_factored_projection_zero_shot_resolution_invariance(grid_h: int, grid_w
     assert preds.shape == (2, grid_h * grid_w)
     assert exits.shape == (2,)
     assert torch.all((preds >= 0) & (preds < 8))
+
+
+def test_eval_fast_path_parity_folded_gate_and_halt_head_skip() -> None:
+    """Fused eval path matches fallback bit-for-bit with open global gate and skips halt_head when unset."""
+    torch = pytest.importorskip("torch")
+    from src.model import TinyRecursiveModel
+
+    class FallbackForwardStepModel(TinyRecursiveModel):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.forward_step_calls = 0
+
+        def forward_step(
+            self,
+            x_emb: torch.Tensor,
+            h: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            self.forward_step_calls += 1
+            return super().forward_step(x_emb, h)
+
+    torch.manual_seed(41)
+    model = TinyRecursiveModel(vocab_size=8, dim=32, depth=2, n_sup_steps=4, alpha_jitter_std=0.0)
+    with torch.no_grad():
+        b0 = model.net.blocks[0]
+        assert b0.global_attn_gate is not None
+        b0.global_attn_gate.uniform_(-0.75, 0.75)
+
+    fallback_model = FallbackForwardStepModel(
+        vocab_size=8, dim=32, depth=2, n_sup_steps=4, alpha_jitter_std=0.0
+    )
+    fallback_model.load_state_dict(model.state_dict())
+
+    model.eval()
+    fallback_model.eval()
+
+    x = torch.randint(0, 8, (6, 81))
+    h_init_before = model.h_init.detach().clone()
+
+    # Track halt_head invocations via a forward hook
+    halt_calls = 0
+
+    def count_halt_hook(_module, _inputs, _output) -> None:
+        nonlocal halt_calls
+        halt_calls += 1
+
+    hook_handle = model.halt_head.register_forward_hook(count_halt_hook)
+    try:
+        # 1) halt_threshold=None: halt_head is skipped; outputs match fallback bit-for-bit
+        preds_fast, exits_fast, stats_fast = model.predict(
+            x,
+            grid_h=9,
+            grid_w=9,
+            max_steps=8,
+            min_steps=2,
+            patience=1,
+            conf_threshold=0.70,
+            fallback_patience=3,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+        preds_fb, exits_fb, stats_fb = fallback_model.predict(
+            x,
+            grid_h=9,
+            grid_w=9,
+            max_steps=8,
+            min_steps=2,
+            patience=1,
+            conf_threshold=0.70,
+            fallback_patience=3,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+        assert halt_calls == 0
+        assert fallback_model.forward_step_calls > 0
+        assert torch.equal(preds_fast, preds_fb)
+        assert torch.equal(exits_fast, exits_fb)
+        assert stats_fast == stats_fb
+        assert torch.equal(model.h_init, h_init_before)
+        assert list(model.buffers()) == []
+
+        # 2) halt_threshold set: halt_head runs and outputs still match fallback bit-for-bit
+        preds_fast_h, exits_fast_h, stats_fast_h = model.predict(
+            x,
+            grid_h=9,
+            grid_w=9,
+            max_steps=8,
+            min_steps=2,
+            patience=1,
+            halt_threshold=0.50,
+            conf_threshold=0.70,
+            fallback_patience=3,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+        preds_fb_h, exits_fb_h, stats_fb_h = fallback_model.predict(
+            x,
+            grid_h=9,
+            grid_w=9,
+            max_steps=8,
+            min_steps=2,
+            patience=1,
+            halt_threshold=0.50,
+            conf_threshold=0.70,
+            fallback_patience=3,
+            track_peak_conf=True,
+            return_stats=True,
+        )
+        assert halt_calls > 0
+        assert torch.equal(preds_fast_h, preds_fb_h)
+        assert torch.equal(exits_fast_h, exits_fb_h)
+        assert stats_fast_h == stats_fb_h
+        assert torch.equal(model.h_init, h_init_before)
+        assert list(model.buffers()) == []
+    finally:
+        hook_handle.remove()
+
+
+@pytest.mark.parametrize(
+    "axial_kernel,use_global_attn",
+    [(0, True), (7, False), (7, True)],
+)
+def test_standalone_spatial_conv_block_eval_does_not_mutate_input(
+    axial_kernel: int,
+    use_global_attn: bool,
+) -> None:
+    """Standalone SpatialConvBlock.eval()(x) preserves caller-owned x and keeps zero registered buffers."""
+    torch = pytest.importorskip("torch")
+    from src.model import SpatialConvBlock
+
+    torch.manual_seed(53)
+    block = SpatialConvBlock(dim=24, axial_kernel=axial_kernel, use_global_attn=use_global_attn)
+    if block.global_attn_gate is not None:
+        with torch.no_grad():
+            block.global_attn_gate.fill_(0.4)
+    block.eval()
+
+    x = torch.randn(2, 9, 9, 24)
+    x_orig = x.clone()
+    with torch.inference_mode():
+        out = block(x)
+    assert torch.equal(x, x_orig)
+    assert out.shape == x.shape
+    assert torch.isfinite(out).all()
+    assert list(block.buffers()) == []
+
+
+def test_training_gradients_unchanged_with_open_global_gate() -> None:
+    """Training mode stays out-of-place and produces identical loss and gradients against fallback."""
+    torch = pytest.importorskip("torch")
+    from src.model import TinyRecursiveModel
+
+    class FallbackStepModel(TinyRecursiveModel):
+        def _strm_step_with_cand(self, x_emb: torch.Tensor, h: torch.Tensor):
+            return super()._strm_step_with_cand(x_emb, h)
+
+    torch.manual_seed(67)
+    model_a = TinyRecursiveModel(vocab_size=6, dim=32, depth=2, n_sup_steps=3, alpha_jitter_std=0.0)
+    with torch.no_grad():
+        assert model_a.net.blocks[0].global_attn_gate is not None
+        model_a.net.blocks[0].global_attn_gate.fill_(0.3)
+
+    model_b = FallbackStepModel(vocab_size=6, dim=32, depth=2, n_sup_steps=3, alpha_jitter_std=0.0)
+    model_b.load_state_dict(model_a.state_dict())
+
+    model_a.train()
+    model_b.train()
+
+    x = torch.randint(0, 6, (4, 36))
+    y = torch.randint(0, 6, (4, 36))
+
+    loss_a, _, h_a = model_a.compute_loss_and_state(x, y, grid_h=6, grid_w=6, fp_weight=0.2)
+    loss_a.backward()
+
+    loss_b, _, h_b = model_b.compute_loss_and_state(x, y, grid_h=6, grid_w=6, fp_weight=0.2)
+    loss_b.backward()
+
+    assert torch.allclose(loss_a, loss_b, atol=1e-6)
+    assert torch.allclose(h_a, h_b, atol=1e-6)
+    assert list(model_a.buffers()) == []
+    for (name, p_a), (_, p_b) in zip(model_a.named_parameters(), model_b.named_parameters()):
+        if p_a.grad is None or p_b.grad is None:
+            assert p_a.grad is None and p_b.grad is None, f"Grad presence mismatch for {name}"
+        else:
+            assert torch.allclose(p_a.grad, p_b.grad, atol=1e-5), f"Grad mismatch for {name}"
+
