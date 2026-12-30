@@ -9,14 +9,13 @@ def test_compute_batch_size_area_adaptive() -> None:
     pytest.importorskip("torch")
     from src.train import _compute_batch_size
 
-    assert _compute_batch_size(15, 15) == 8
+    assert _compute_batch_size(15, 15) == 16
     assert _compute_batch_size(9, 9) == 16
     assert _compute_batch_size(8, 8) == 16
-    # Intermediate grid size scales smoothly inside [8, 16]
-    assert _compute_batch_size(12, 12) == 12
+    assert _compute_batch_size(12, 12) == 16
     # Clamps cleanly at extremes
     assert _compute_batch_size(4, 4) == 16
-    assert _compute_batch_size(25, 25) == 8
+    assert _compute_batch_size(25, 25) == 16
 
 
 def test_decoupled_weight_decay_groups() -> None:
@@ -72,7 +71,7 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     torch = pytest.importorskip("torch")
     from src.train import train_model
 
-    # 15x15 -> batch_size=8, dim=96 (32 samples -> 4 optimizer steps)
+    # 15x15 -> batch_size=16, dim=96 (32 samples -> 2 optimizer steps)
     x15 = torch.randint(0, 5, (32, 225))
     y15 = torch.randint(0, 5, (32, 225))
     model15, meta15 = train_model(
@@ -80,8 +79,8 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     )
     assert model15.dim == 96
     assert meta15["dim"] == 96
-    assert meta15["batch_size"] == 8
-    assert meta15["steps"] == 4
+    assert meta15["batch_size"] == 16
+    assert meta15["steps"] == 2
     assert meta15["samples_seen"] == 32
 
     # 9x9 -> batch_size=16, dim=96 (32 samples -> 2 optimizer steps)

@@ -14,8 +14,8 @@ from src.data_gen import prepare_batch
 from src.model import TinyRecursiveModel
 
 
-def _compute_batch_size(grid_h: int, grid_w: int, target_tokens: int = 1800) -> int:
-    return max(8, min(16, target_tokens // max(1, grid_h * grid_w)))
+def _compute_batch_size(grid_h: int, grid_w: int, target_tokens: int = 3600) -> int:
+    return max(16, min(16, target_tokens // max(1, grid_h * grid_w)))
 
 
 def _build_optimizer(
@@ -80,7 +80,7 @@ def train_model(
 
     optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
 
-    batch_size = _compute_batch_size(grid_h=grid_h, grid_w=grid_w, target_tokens=1800)
+    batch_size = _compute_batch_size(grid_h=grid_h, grid_w=grid_w, target_tokens=3600)
     n_samples = train_x.size(0)
     steps = 0
     epochs = 0
