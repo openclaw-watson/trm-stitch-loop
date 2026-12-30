@@ -102,13 +102,21 @@ class SpatialConvBlock(nn.Module):
             nn.Linear(channel_hidden, dim),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_impl(
+        self,
+        x: torch.Tensor,
+        folded_gate_weight: torch.Tensor | None = None,
+        inplace_input: bool = False,
+    ) -> torch.Tensor:
         # x: [B, H, W, D]
         B, H, W, D = x.shape
         h = self.norm_spatial(x)
         h_nchw = h.permute(0, 3, 1, 2)
         if self.dw_row is not None and self.dw_col is not None:
-            h_spatial = (self.dw_row(h_nchw) + self.dw_col(h_nchw)).permute(0, 2, 3, 1)
+            if not self.training:
+                h_spatial = self.dw_row(h_nchw).add_(self.dw_col(h_nchw)).permute(0, 2, 3, 1)
+            else:
+                h_spatial = (self.dw_row(h_nchw) + self.dw_col(h_nchw)).permute(0, 2, 3, 1)
         else:
             assert self.dwconv is not None
             h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
@@ -122,12 +130,25 @@ class SpatialConvBlock(nn.Module):
             attn_logits = self.global_attn_score(h_flat).squeeze(-1) * math.log(max(2, H * W))
             attn_weights = F.softmax(attn_logits, dim=-1)
             h_summary = torch.bmm(attn_weights.unsqueeze(1), h_flat)
-            h_attn = self.global_attn_proj(h_summary).unsqueeze(1) * torch.tanh(self.global_attn_gate)
-            h_row = h_row + h_attn
+            if not self.training and folded_gate_weight is not None:
+                h_attn = F.linear(h_summary, folded_gate_weight).unsqueeze(1)
+            else:
+                h_attn = self.global_attn_proj(h_summary).unsqueeze(1) * torch.tanh(self.global_attn_gate)
+            if not self.training:
+                h_row.add_(h_attn)
+            else:
+                h_row = h_row + h_attn
         h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True))
-        x = x + h_spatial + h_global
-        x = x + self.channel_mlp(self.norm_channel(x))
+        if not self.training and inplace_input:
+            x.add_(h_spatial).add_(h_global)
+            x.add_(self.channel_mlp(self.norm_channel(x)))
+        else:
+            x = x + h_spatial + h_global
+            x = x + self.channel_mlp(self.norm_channel(x))
         return x
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._forward_impl(x)
 
 
 class ResolutionInvariantNet(nn.Module):
@@ -146,6 +167,20 @@ class ResolutionInvariantNet(nn.Module):
             ]
         )
         self.final_norm = RMSNorm(dim)
+
+    def _forward_eval(
+        self,
+        x: torch.Tensor,
+        folded_gate_weights: list[torch.Tensor | None] | None = None,
+        inplace_input: bool = False,
+    ) -> torch.Tensor:
+        if folded_gate_weights is None:
+            for block in self.blocks:
+                x = block._forward_impl(x, inplace_input=inplace_input)
+        else:
+            for block, folded_w in zip(self.blocks, folded_gate_weights):
+                x = block._forward_impl(x, folded_gate_weight=folded_w, inplace_input=inplace_input)
+        return self.final_norm(x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for block in self.blocks:
@@ -247,7 +282,10 @@ class TinyRecursiveModel(nn.Module):
         alpha = self._sample_alpha(x_emb)
         x_in = self._project_input(x_emb) if x_proj is None else x_proj
         h_cand = self.net(x_in + self.in_proj_h(h))
-        h_next = (1.0 - alpha) * h + alpha * h_cand
+        if not self.training:
+            h_next = torch.lerp(h, h_cand, alpha)
+        else:
+            h_next = (1.0 - alpha) * h + alpha * h_cand
         return h_next, h_cand
 
     def strm_step(
@@ -421,7 +459,7 @@ class TinyRecursiveModel(nn.Module):
         )
         return loss, meta
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def predict(
         self,
         x: torch.Tensor,
@@ -467,6 +505,27 @@ class TinyRecursiveModel(nn.Module):
             and type(self)._strm_step_with_cand is TinyRecursiveModel._strm_step_with_cand
         )
         x_proj = self._project_input(x_emb) if use_precomputed_step else None
+        use_eval_fast_path = (
+            (not self.training)
+            and use_precomputed_step
+            and type(self.net) is ResolutionInvariantNet
+        )
+        eval_alpha: torch.Tensor | None = None
+        folded_gate_weights: list[torch.Tensor | None] | None = None
+        if use_eval_fast_path:
+            eval_alpha = self._sample_alpha(x_emb)
+            folded_gate_weights = [
+                (
+                    block.global_attn_proj.weight * torch.tanh(block.global_attn_gate).view(-1, 1)
+                    if (
+                        block.global_attn_score is not None
+                        and block.global_attn_proj is not None
+                        and block.global_attn_gate is not None
+                    )
+                    else None
+                )
+                for block in self.net.blocks
+            ]
         h = self.init_state(B, grid_h, grid_w, device)
         active_idx = torch.arange(B, device=device)
         prev_preds: torch.Tensor | None = None
@@ -481,9 +540,21 @@ class TinyRecursiveModel(nn.Module):
         conf_trigger_count = 0
         peak_restore_count = 0
         preds = final_preds
+        compute_halt = halt_threshold is not None
 
         for step in range(1, max_steps + 1):
-            if use_precomputed_step:
+            if use_eval_fast_path:
+                assert x_proj is not None and eval_alpha is not None
+                step_in = self.in_proj_h(h).add_(x_proj)
+                h_cand = self.net._forward_eval(
+                    step_in,
+                    folded_gate_weights=folded_gate_weights,
+                    inplace_input=True,
+                )
+                h = torch.lerp(h, h_cand, eval_alpha)
+                logits = self.out_head(self._slow_channels(h))
+                halt_logit = self.halt_head(h.mean(dim=(1, 2))).squeeze(-1) if compute_halt else None
+            elif use_precomputed_step:
                 h, logits, halt_logit = self.forward_step(x_emb, h, x_proj=x_proj)
             else:
                 h, logits, halt_logit = self.forward_step(x_emb, h)
@@ -526,6 +597,7 @@ class TinyRecursiveModel(nn.Module):
                     if use_gate:
                         if is_stable.any():
                             if halt_threshold is not None:
+                                assert halt_logit is not None
                                 halt_gate[is_stable] = torch.sigmoid(halt_logit[is_stable]) >= halt_threshold
 
                             if conf_threshold is not None:
