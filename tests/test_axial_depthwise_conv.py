@@ -15,21 +15,29 @@ def test_resolution_invariant_net_axial_dwconv_configuration() -> None:
     assert params <= MAX_PARAMS, f"Expected params <= {MAX_PARAMS}, got {params}"
     assert params < 175_000, f"Expected compact parameter count at dim=96, got {params}"
 
-    # Block 0 uses 5x5 local depthwise conv + global row/col projections
+    # Block 0 uses 3x3 base depthwise conv + gated 5x5 parallel wide residual + gated row/col projections
     b0 = model.net.blocks[0]
     assert b0.axial_kernel == 0
     assert b0.local_kernel == 5
     assert b0.dwconv is not None
-    assert b0.dwconv.kernel_size == (5, 5)
-    assert b0.dwconv.padding == (2, 2)
+    assert b0.dwconv.kernel_size == (3, 3)
+    assert b0.dwconv.padding == (1, 1)
     assert b0.dwconv.groups == 96
+    assert b0.dwconv_wide is not None
+    assert b0.dwconv_wide.kernel_size == (5, 5)
+    assert b0.dwconv_wide.padding == (2, 2)
+    assert b0.dwconv_wide.groups == 96
+    assert b0.dwconv_wide.bias is None
+    assert b0.wide_gate is not None and b0.wide_gate.shape == (1, 1, 1, 96)
     assert b0.dw_row is None and b0.dw_col is None
     assert b0.row_proj is not None and b0.col_proj is not None
+    assert b0.row_gate.shape == (1, 1, 1, 96) and b0.col_gate.shape == (1, 1, 1, 96)
 
-    # Final block uses O(L) 1D depthwise axial convs (1x7 + 7x1) while retaining global row/col projections
+    # Final block uses O(L) 1D depthwise axial convs (1x7 + 7x1) while retaining gated row/col projections
     b1 = model.net.blocks[1]
     assert b1.axial_kernel == 7
     assert b1.dwconv is None
+    assert b1.dwconv_wide is None and b1.wide_gate is None
     assert b1.dw_row is not None and b1.dw_col is not None
     assert b1.dw_row.kernel_size == (1, 7)
     assert b1.dw_row.padding == (0, 3)
@@ -38,6 +46,7 @@ def test_resolution_invariant_net_axial_dwconv_configuration() -> None:
     assert b1.dw_col.padding == (3, 0)
     assert b1.dw_col.groups == 96
     assert b1.row_proj is not None and b1.col_proj is not None
+    assert b1.row_gate.shape == (1, 1, 1, 96) and b1.col_gate.shape == (1, 1, 1, 96)
 
     # Zero fixed-size spatial buffers registered on the model
     assert list(model.buffers()) == []
@@ -120,8 +129,8 @@ def test_local_kernel_validation_rejects_invalid_values(bad_kernel: int) -> None
         TinyRecursiveModel(vocab_size=5, dim=16, depth=2, local_kernel=bad_kernel)
 
 
-@pytest.mark.parametrize("local_kernel,expected_std", [(3, 0.05), (5, 0.03), (7, 0.05 * 3.0 / 7.0)])
-def test_local_kernel_configuration_and_init_scaling(local_kernel: int, expected_std: float) -> None:
+@pytest.mark.parametrize("local_kernel", [3, 5, 7])
+def test_local_kernel_configuration_and_init_scaling(local_kernel: int) -> None:
     torch = pytest.importorskip("torch")
     from src.model import TinyRecursiveModel
 
@@ -131,13 +140,26 @@ def test_local_kernel_configuration_and_init_scaling(local_kernel: int, expected
     b0 = model.net.blocks[0]
     assert b0.local_kernel == local_kernel
     assert b0.dwconv is not None
-    assert b0.dwconv.kernel_size == (local_kernel, local_kernel)
-    assert b0.dwconv.padding == (local_kernel // 2, local_kernel // 2)
+    assert b0.dwconv.kernel_size == (3, 3)
+    assert b0.dwconv.padding == (1, 1)
     assert b0.dwconv.groups == 256
     assert b0.dwconv.bias is not None
     assert torch.all(b0.dwconv.bias == 0.0)
-    empirical_std = b0.dwconv.weight.std().item()
-    assert empirical_std == pytest.approx(expected_std, rel=0.1)
+    assert b0.dwconv.weight.std().item() == pytest.approx(0.05, rel=0.1)
+
+    if local_kernel > 3:
+        assert b0.dwconv_wide is not None
+        assert b0.dwconv_wide.kernel_size == (local_kernel, local_kernel)
+        assert b0.dwconv_wide.padding == (local_kernel // 2, local_kernel // 2)
+        assert b0.dwconv_wide.groups == 256
+        assert b0.dwconv_wide.bias is None
+        assert b0.dwconv_wide.weight.std().item() == pytest.approx(0.02, rel=0.1)
+        assert b0.wide_gate is not None
+        assert b0.wide_gate.shape == (1, 1, 1, 256)
+        assert torch.all(b0.wide_gate == 0.0)
+    else:
+        assert b0.dwconv_wide is None
+        assert b0.wide_gate is None
 
 
 def test_local_dwconv_5x5_translation_equivariance() -> None:
@@ -154,10 +176,10 @@ def test_local_dwconv_5x5_translation_equivariance() -> None:
     h1[0, :, 5, 5] = impulse
     h2[0, :, 8, 9] = impulse
 
-    assert block.dwconv is not None
+    assert block.dwconv_wide is not None
     with torch.no_grad():
-        y1 = block.dwconv(h1)
-        y2 = block.dwconv(h2)
+        y1 = block.dwconv_wide(h1)
+        y2 = block.dwconv_wide(h2)
 
     # Interior 5x5 patch around (5,5) matches shifted 5x5 patch around (8,9)
     assert torch.allclose(y1[0, :, 3:8, 3:8], y2[0, :, 6:11, 7:12], atol=1e-6)

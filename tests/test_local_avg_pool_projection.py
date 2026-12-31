@@ -7,7 +7,7 @@ import pytest
 
 @pytest.mark.parametrize(
     "vocab_size,expected_params",
-    [(5, 162_966), (10, 163_691), (12, 163_981)],
+    [(5, 164_310), (10, 165_035), (12, 165_325)],
 )
 def test_local_proj_parameter_count_and_configuration(vocab_size: int, expected_params: int) -> None:
     """Verify exact dim=96 parameter counts, local_proj init/shape, and zero registered buffers."""
@@ -109,8 +109,12 @@ def test_local_proj_eval_fast_path_parity_and_no_input_mutation(
     torch.manual_seed(19)
     dim = 32
     block = SpatialConvBlock(dim=dim, axial_kernel=axial_kernel, use_global_attn=use_global_attn)
-    if block.global_attn_gate is not None:
-        with torch.no_grad():
+    with torch.no_grad():
+        block.row_gate.uniform_(-0.5, 0.5)
+        block.col_gate.uniform_(-0.5, 0.5)
+        if block.wide_gate is not None:
+            block.wide_gate.uniform_(-0.5, 0.5)
+        if block.global_attn_gate is not None:
             block.global_attn_gate.uniform_(-0.5, 0.5)
     block.eval()
 
@@ -118,19 +122,11 @@ def test_local_proj_eval_fast_path_parity_and_no_input_mutation(
     x_orig = x.clone()
     x_inplace = x.clone()
 
-    folded_w = (
-        block.global_attn_proj.weight * torch.tanh(block.global_attn_gate).view(-1, 1)
-        if (
-            block.global_attn_score is not None
-            and block.global_attn_proj is not None
-            and block.global_attn_gate is not None
-        )
-        else None
-    )
+    folded_w = block._fold_eval_weights()
 
     with torch.inference_mode():
         out_std = block._forward_impl(x, inplace_input=False)
-        out_fast = block._forward_impl(x_inplace, folded_gate_weight=folded_w, inplace_input=True)
+        out_fast = block._forward_impl(x_inplace, folded_weights=folded_w, inplace_input=True)
 
     # Caller-owned input must not be mutated when inplace_input=False
     assert torch.equal(x, x_orig)

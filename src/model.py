@@ -13,6 +13,7 @@ STITCH LOOP RESEARCH SURFACE (ALL CHANGES MUST BE DOMAIN-AGNOSTIC):
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import torch
@@ -28,6 +29,15 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
+
+
+@dataclass(frozen=True)
+class _FoldedBlockWeights:
+    row_weight: torch.Tensor
+    col_weight: torch.Tensor
+    global_attn_weight: torch.Tensor | None
+    wide_weight: torch.Tensor | None
+    wide_bias: torch.Tensor | None
 
 
 class SpatialConvBlock(nn.Module):
@@ -55,6 +65,8 @@ class SpatialConvBlock(nn.Module):
         if axial_kernel > 1:
             pad = axial_kernel // 2
             self.dwconv: nn.Conv2d | None = None
+            self.dwconv_wide: nn.Conv2d | None = None
+            self.wide_gate: nn.Parameter | None = None
             self.dw_row: nn.Conv2d | None = nn.Conv2d(
                 dim, dim, kernel_size=(1, axial_kernel), padding=(0, pad), groups=dim, bias=True
             )
@@ -66,19 +78,41 @@ class SpatialConvBlock(nn.Module):
             nn.init.zeros_(self.dw_row.bias)
             nn.init.normal_(self.dw_col.weight, std=0.035)
         else:
-            self.dwconv = nn.Conv2d(
-                dim, dim, kernel_size=local_kernel, padding=local_kernel // 2, groups=dim
-            )
-            nn.init.normal_(self.dwconv.weight, std=0.05 * (3.0 / local_kernel))
-            if self.dwconv.bias is not None:
-                nn.init.zeros_(self.dwconv.bias)
+            if local_kernel > 3:
+                self.dwconv = nn.Conv2d(dim, dim, kernel_size=3, padding=1, groups=dim)
+                nn.init.normal_(self.dwconv.weight, std=0.05)
+                if self.dwconv.bias is not None:
+                    nn.init.zeros_(self.dwconv.bias)
+                self.dwconv_wide = nn.Conv2d(
+                    dim,
+                    dim,
+                    kernel_size=local_kernel,
+                    padding=local_kernel // 2,
+                    groups=dim,
+                    bias=False,
+                )
+                nn.init.normal_(self.dwconv_wide.weight, std=0.02)
+                if self.dwconv_wide.bias is not None:
+                    nn.init.zeros_(self.dwconv_wide.bias)
+                self.wide_gate = nn.Parameter(torch.zeros(1, 1, 1, dim))
+            else:
+                self.dwconv = nn.Conv2d(
+                    dim, dim, kernel_size=local_kernel, padding=local_kernel // 2, groups=dim
+                )
+                nn.init.normal_(self.dwconv.weight, std=0.05 * (3.0 / local_kernel))
+                if self.dwconv.bias is not None:
+                    nn.init.zeros_(self.dwconv.bias)
+                self.dwconv_wide = None
+                self.wide_gate = None
             self.dw_row = None
             self.dw_col = None
 
-        # Lightweight resolution-invariant row/col/local summary projections
+        # Lightweight resolution-invariant row/col/local summary projections with zero-init 4D tanh gates on row/col
         self.row_proj = nn.Linear(dim, dim, bias=False)
         self.col_proj = nn.Linear(dim, dim, bias=False)
         self.local_proj = nn.Linear(dim, dim, bias=False)
+        self.row_gate = nn.Parameter(torch.zeros(1, 1, 1, dim))
+        self.col_gate = nn.Parameter(torch.zeros(1, 1, 1, dim))
         nn.init.normal_(self.row_proj.weight, std=0.02)
         nn.init.normal_(self.col_proj.weight, std=0.02)
         nn.init.normal_(self.local_proj.weight, std=0.02)
@@ -104,10 +138,35 @@ class SpatialConvBlock(nn.Module):
             nn.Linear(channel_hidden, dim),
         )
 
+    def _fold_eval_weights(self) -> _FoldedBlockWeights:
+        row_weight = self.row_proj.weight * torch.tanh(self.row_gate).view(-1, 1)
+        col_weight = self.col_proj.weight * torch.tanh(self.col_gate).view(-1, 1)
+        global_attn_weight: torch.Tensor | None = None
+        if (
+            self.global_attn_score is not None
+            and self.global_attn_proj is not None
+            and self.global_attn_gate is not None
+        ):
+            global_attn_weight = self.global_attn_proj.weight * torch.tanh(self.global_attn_gate).view(-1, 1)
+        wide_weight: torch.Tensor | None = None
+        wide_bias: torch.Tensor | None = None
+        if self.dwconv_wide is not None and self.wide_gate is not None:
+            wide_scale = torch.tanh(self.wide_gate)
+            wide_weight = self.dwconv_wide.weight * wide_scale.view(-1, 1, 1, 1)
+            if self.dwconv_wide.bias is not None:
+                wide_bias = self.dwconv_wide.bias * wide_scale.view(-1)
+        return _FoldedBlockWeights(
+            row_weight=row_weight,
+            col_weight=col_weight,
+            global_attn_weight=global_attn_weight,
+            wide_weight=wide_weight,
+            wide_bias=wide_bias,
+        )
+
     def _forward_impl(
         self,
         x: torch.Tensor,
-        folded_gate_weight: torch.Tensor | None = None,
+        folded_weights: _FoldedBlockWeights | None = None,
         inplace_input: bool = False,
     ) -> torch.Tensor:
         # x: [B, H, W, D]
@@ -121,11 +180,33 @@ class SpatialConvBlock(nn.Module):
                 h_spatial = (self.dw_row(h_nchw) + self.dw_col(h_nchw)).permute(0, 2, 3, 1)
         else:
             assert self.dwconv is not None
-            h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
+            h_spatial_nchw = self.dwconv(h_nchw)
+            if self.dwconv_wide is not None and self.wide_gate is not None:
+                if not self.training and folded_weights is not None and folded_weights.wide_weight is not None:
+                    h_wide = F.conv2d(
+                        h_nchw,
+                        folded_weights.wide_weight,
+                        folded_weights.wide_bias,
+                        stride=self.dwconv_wide.stride,
+                        padding=self.dwconv_wide.padding,
+                        dilation=self.dwconv_wide.dilation,
+                        groups=self.dwconv_wide.groups,
+                    )
+                    h_spatial_nchw = h_spatial_nchw.add_(h_wide)
+                else:
+                    h_wide = self.dwconv_wide(h_nchw) * torch.tanh(self.wide_gate).view(1, -1, 1, 1)
+                    if not self.training:
+                        h_spatial_nchw = h_spatial_nchw.add_(h_wide)
+                    else:
+                        h_spatial_nchw = h_spatial_nchw + h_wide
+            h_spatial = h_spatial_nchw.permute(0, 2, 3, 1)
         h_local = self.local_proj(
             F.avg_pool2d(h_nchw, kernel_size=3, stride=1, padding=1).permute(0, 2, 3, 1)
         )
-        h_row = self.row_proj(h.mean(dim=2, keepdim=True))
+        if not self.training and folded_weights is not None:
+            h_row = F.linear(h.mean(dim=2, keepdim=True), folded_weights.row_weight)
+        else:
+            h_row = self.row_proj(h.mean(dim=2, keepdim=True)) * torch.tanh(self.row_gate)
         if (
             self.global_attn_score is not None
             and self.global_attn_proj is not None
@@ -135,15 +216,19 @@ class SpatialConvBlock(nn.Module):
             attn_logits = self.global_attn_score(h_flat).squeeze(-1) * math.log(max(2, H * W))
             attn_weights = F.softmax(attn_logits, dim=-1)
             h_summary = torch.bmm(attn_weights.unsqueeze(1), h_flat)
-            if not self.training and folded_gate_weight is not None:
-                h_attn = F.linear(h_summary, folded_gate_weight).unsqueeze(1)
+            if not self.training and folded_weights is not None and folded_weights.global_attn_weight is not None:
+                h_attn = F.linear(h_summary, folded_weights.global_attn_weight).unsqueeze(1)
             else:
                 h_attn = self.global_attn_proj(h_summary).unsqueeze(1) * torch.tanh(self.global_attn_gate)
             if not self.training:
                 h_row.add_(h_attn)
             else:
                 h_row = h_row + h_attn
-        h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True))
+        if not self.training and folded_weights is not None:
+            h_col = F.linear(h.mean(dim=1, keepdim=True), folded_weights.col_weight)
+        else:
+            h_col = self.col_proj(h.mean(dim=1, keepdim=True)) * torch.tanh(self.col_gate)
+        h_global = h_row + h_col
         if not self.training and inplace_input:
             x.add_(h_spatial).add_(h_local).add_(h_global)
             x.add_(self.channel_mlp(self.norm_channel(x)))
@@ -176,15 +261,15 @@ class ResolutionInvariantNet(nn.Module):
     def _forward_eval(
         self,
         x: torch.Tensor,
-        folded_gate_weights: list[torch.Tensor | None] | None = None,
+        folded_weights: list[_FoldedBlockWeights] | None = None,
         inplace_input: bool = False,
     ) -> torch.Tensor:
-        if folded_gate_weights is None:
+        if folded_weights is None:
             for block in self.blocks:
                 x = block._forward_impl(x, inplace_input=inplace_input)
         else:
-            for block, folded_w in zip(self.blocks, folded_gate_weights):
-                x = block._forward_impl(x, folded_gate_weight=folded_w, inplace_input=inplace_input)
+            for block, folded_w in zip(self.blocks, folded_weights):
+                x = block._forward_impl(x, folded_weights=folded_w, inplace_input=inplace_input)
         return self.final_norm(x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -524,21 +609,10 @@ class TinyRecursiveModel(nn.Module):
             and type(self.net) is ResolutionInvariantNet
         )
         eval_alpha: torch.Tensor | None = None
-        folded_gate_weights: list[torch.Tensor | None] | None = None
+        folded_weights: list[_FoldedBlockWeights] | None = None
         if use_eval_fast_path:
             eval_alpha = self._sample_alpha(x_emb)
-            folded_gate_weights = [
-                (
-                    block.global_attn_proj.weight * torch.tanh(block.global_attn_gate).view(-1, 1)
-                    if (
-                        block.global_attn_score is not None
-                        and block.global_attn_proj is not None
-                        and block.global_attn_gate is not None
-                    )
-                    else None
-                )
-                for block in self.net.blocks
-            ]
+            folded_weights = [block._fold_eval_weights() for block in self.net.blocks]
         h = self.init_state(B, grid_h, grid_w, device)
         active_idx = torch.arange(B, device=device)
         prev_preds: torch.Tensor | None = None
@@ -561,7 +635,7 @@ class TinyRecursiveModel(nn.Module):
                 step_in = self.in_proj_h(h).add_(x_proj)
                 h_cand = self.net._forward_eval(
                     step_in,
-                    folded_gate_weights=folded_gate_weights,
+                    folded_weights=folded_weights,
                     inplace_input=True,
                 )
                 h = torch.lerp(h, h_cand, eval_alpha)
