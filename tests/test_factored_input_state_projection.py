@@ -76,7 +76,7 @@ def test_factored_projection_parameter_count_and_weight_decay_groups() -> None:
     )
     assert added_params == dim + 2 * dim * dim == 18_528
     total_params = sum(p.numel() for p in model.parameters())
-    assert total_params < 150_000
+    assert total_params < 175_000
 
     optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
     decay_ids = {id(p) for p in optimizer.param_groups[0]["params"]}

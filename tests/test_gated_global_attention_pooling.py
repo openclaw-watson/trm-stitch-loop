@@ -22,10 +22,14 @@ def test_global_attention_pooling_zero_init_exact_baseline_parity() -> None:
         out = block(x)
         # Compute exact baseline output without global attention branch
         h = block.norm_spatial(x)
+        h_nchw = h.permute(0, 3, 1, 2)
         assert block.dwconv is not None
-        h_spatial = block.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+        h_spatial = block.dwconv(h_nchw).permute(0, 2, 3, 1)
+        h_local = block.local_proj(
+            torch.nn.functional.avg_pool2d(h_nchw, kernel_size=3, stride=1, padding=1).permute(0, 2, 3, 1)
+        )
         h_global = block.row_proj(h.mean(dim=2, keepdim=True)) + block.col_proj(h.mean(dim=1, keepdim=True))
-        expected = x + h_spatial + h_global
+        expected = x + h_spatial + h_local + h_global
         expected = expected + block.channel_mlp(block.norm_channel(expected))
 
     assert torch.allclose(out, expected, atol=1e-6)
@@ -50,6 +54,7 @@ def test_global_attention_pooling_broadcasts_salient_cell_when_gate_open() -> No
             block.dwconv.bias.zero_()
         block.row_proj.weight.zero_()
         block.col_proj.weight.zero_()
+        block.local_proj.weight.zero_()
         for p in block.channel_mlp.parameters():
             p.zero_()
 

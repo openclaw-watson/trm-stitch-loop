@@ -31,7 +31,7 @@ class RMSNorm(nn.Module):
 
 
 class SpatialConvBlock(nn.Module):
-    """Resolution-invariant 2D spatial block: local/axial depthwise conv + row/col global proj + channel MLP."""
+    """Resolution-invariant 2D spatial block: local/axial depthwise conv + 3x3 local/row/col proj + channel MLP."""
 
     def __init__(
         self,
@@ -75,11 +75,13 @@ class SpatialConvBlock(nn.Module):
             self.dw_row = None
             self.dw_col = None
 
-        # Lightweight resolution-invariant row/col summary projections
+        # Lightweight resolution-invariant row/col/local summary projections
         self.row_proj = nn.Linear(dim, dim, bias=False)
         self.col_proj = nn.Linear(dim, dim, bias=False)
+        self.local_proj = nn.Linear(dim, dim, bias=False)
         nn.init.normal_(self.row_proj.weight, std=0.02)
         nn.init.normal_(self.col_proj.weight, std=0.02)
+        nn.init.normal_(self.local_proj.weight, std=0.02)
 
         # Gated scale-normalized global attention-pooling residual branch.
         # 4D gate shape (1, 1, 1, dim) broadcasts directly and receives weight decay so
@@ -120,6 +122,9 @@ class SpatialConvBlock(nn.Module):
         else:
             assert self.dwconv is not None
             h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
+        h_local = self.local_proj(
+            F.avg_pool2d(h_nchw, kernel_size=3, stride=1, padding=1).permute(0, 2, 3, 1)
+        )
         h_row = self.row_proj(h.mean(dim=2, keepdim=True))
         if (
             self.global_attn_score is not None
@@ -140,10 +145,10 @@ class SpatialConvBlock(nn.Module):
                 h_row = h_row + h_attn
         h_global = h_row + self.col_proj(h.mean(dim=1, keepdim=True))
         if not self.training and inplace_input:
-            x.add_(h_spatial).add_(h_global)
+            x.add_(h_spatial).add_(h_local).add_(h_global)
             x.add_(self.channel_mlp(self.norm_channel(x)))
         else:
-            x = x + h_spatial + h_global
+            x = x + h_spatial + h_local + h_global
             x = x + self.channel_mlp(self.norm_channel(x))
         return x
 
