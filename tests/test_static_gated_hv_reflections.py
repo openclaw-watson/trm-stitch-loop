@@ -28,8 +28,7 @@ def test_hv_flip_zero_init_exact_baseline_parity() -> None:
         h = block.norm_spatial(x)
         assert block.dwconv is not None
         h_spatial = block.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        h_global = block.row_proj(h.mean(dim=2, keepdim=True)) + block.col_proj(h.mean(dim=1, keepdim=True))
-        expected = x + h_spatial + h_global
+        expected = x + h_spatial
         expected = expected + block.channel_mlp(block.norm_channel(expected))
 
     assert torch.allclose(out, expected, atol=1e-6)

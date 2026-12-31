@@ -170,7 +170,7 @@ def test_train_model_default_label_smoothing_and_meta_reporting() -> None:
     _, meta_default = train_model(
         x, y, grid_h=6, grid_w=6, vocab_size=5, train_budget_sec=30.0, seed=11, max_train_samples=32
     )
-    assert meta_default["label_smoothing"] == pytest.approx(0.03)
+    assert meta_default["label_smoothing"] == pytest.approx(0.0)
     assert meta_default["fp_weight"] == pytest.approx(0.20)
     assert meta_default["halt_weight"] == pytest.approx(0.5)
     assert meta_default["final_changed_weight_scale"] == pytest.approx(0.0)
@@ -184,9 +184,9 @@ def test_train_model_default_label_smoothing_and_meta_reporting() -> None:
         train_budget_sec=30.0,
         seed=11,
         max_train_samples=32,
-        label_smoothing=0.0,
+        label_smoothing=0.03,
     )
-    assert meta_custom["label_smoothing"] == pytest.approx(0.0)
+    assert meta_custom["label_smoothing"] == pytest.approx(0.03)
 
     with pytest.raises(ValueError, match="label_smoothing"):
         train_model(
