@@ -15,10 +15,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_HAS_MKLDNN_LINEAR_POINTWISE: bool = (
+    hasattr(torch.ops, "mkldnn")
+    and hasattr(torch.ops.mkldnn, "_linear_pointwise")
+    and hasattr(torch.ops.mkldnn._linear_pointwise, "binary")
+)
+_MKLDNN_MLP_MIN_TOKENS: int = 3072
+
+
+class _EvalBlockCache(NamedTuple):
+    dwconv_w: torch.Tensor | None
+    dwconv_wide_w: torch.Tensor | None
+    dwconv_wide_b: torch.Tensor | None
+    dw_row_w: torch.Tensor | None
+    dw_col_w: torch.Tensor | None
+    row_proj_w: torch.Tensor
+    col_proj_w: torch.Tensor
+    global_attn_score_w: torch.Tensor | None
+    global_attn_proj_w: torch.Tensor | None
+    mlp_w1: torch.Tensor
+    mlp_b1: torch.Tensor | None
+    mlp_w2: torch.Tensor
+    mlp_b2: torch.Tensor | None
 
 
 class RMSNorm(nn.Module):
@@ -136,6 +160,69 @@ class SpatialConvBlock(nn.Module):
             nn.Linear(channel_hidden, dim),
         )
 
+    def _build_eval_cache(self) -> _EvalBlockCache:
+        """Fold norm_spatial/norm_channel weights and branch gates for eval-only inference."""
+        w_s = self.norm_spatial.weight
+        w_s_conv = w_s.view(-1, 1, 1, 1)
+        w_s_in = w_s.view(1, -1)
+
+        dwconv_wide_w: torch.Tensor | None = None
+        dwconv_wide_b: torch.Tensor | None = None
+        if self.dw_row is not None and self.dw_col is not None:
+            dwconv_w = None
+            dw_row_w = self.dw_row.weight * w_s_conv
+            dw_col_w = self.dw_col.weight * w_s_conv
+        else:
+            assert self.dwconv is not None
+            dwconv_w = self.dwconv.weight * w_s_conv
+            if self.dwconv_wide is not None and self.wide_gate is not None:
+                wide_scale = torch.tanh(self.wide_gate)
+                dwconv_wide_w = self.dwconv_wide.weight * (wide_scale.view(-1, 1, 1, 1) * w_s_conv)
+                if self.dwconv_wide.bias is not None:
+                    dwconv_wide_b = self.dwconv_wide.bias * wide_scale.view(-1)
+            dw_row_w = None
+            dw_col_w = None
+
+        row_proj_w = self.row_proj.weight * torch.tanh(self.row_gate).view(-1, 1) * w_s_in
+        col_proj_w = self.col_proj.weight * torch.tanh(self.col_gate).view(-1, 1) * w_s_in
+
+        if (
+            self.global_attn_score is not None
+            and self.global_attn_proj is not None
+            and self.global_attn_gate is not None
+        ):
+            global_attn_score_w: torch.Tensor | None = self.global_attn_score.weight * w_s_in
+            global_attn_proj_w: torch.Tensor | None = (
+                self.global_attn_proj.weight * torch.tanh(self.global_attn_gate).view(-1, 1) * w_s_in
+            )
+        else:
+            global_attn_score_w = None
+            global_attn_proj_w = None
+
+        mlp_lin1 = self.channel_mlp[0]
+        mlp_lin2 = self.channel_mlp[2]
+        assert isinstance(mlp_lin1, nn.Linear) and isinstance(mlp_lin2, nn.Linear)
+        mlp_w1 = mlp_lin1.weight * self.norm_channel.weight.view(1, -1)
+        mlp_b1 = mlp_lin1.bias
+        mlp_w2 = mlp_lin2.weight
+        mlp_b2 = mlp_lin2.bias
+
+        return _EvalBlockCache(
+            dwconv_w=dwconv_w,
+            dwconv_wide_w=dwconv_wide_w,
+            dwconv_wide_b=dwconv_wide_b,
+            dw_row_w=dw_row_w,
+            dw_col_w=dw_col_w,
+            row_proj_w=row_proj_w,
+            col_proj_w=col_proj_w,
+            global_attn_score_w=global_attn_score_w,
+            global_attn_proj_w=global_attn_proj_w,
+            mlp_w1=mlp_w1,
+            mlp_b1=mlp_b1,
+            mlp_w2=mlp_w2,
+            mlp_b2=mlp_b2,
+        )
+
     def _fold_eval_weights(self) -> _FoldedBlockWeights:
         row_weight = self.row_proj.weight * torch.tanh(self.row_gate).view(-1, 1)
         col_weight = self.col_proj.weight * torch.tanh(self.col_gate).view(-1, 1)
@@ -166,9 +253,135 @@ class SpatialConvBlock(nn.Module):
         x: torch.Tensor,
         folded_weights: _FoldedBlockWeights | None = None,
         inplace_input: bool = False,
+        eval_cache: _EvalBlockCache | None = None,
     ) -> torch.Tensor:
         # x: [B, H, W, D]
         B, H, W, D = x.shape
+        if not self.training and eval_cache is not None:
+            if not inplace_input:
+                x = x.clone()
+            h = F.rms_norm(x, (D,), None, self.norm_spatial.eps)
+            h_row = F.linear(h.mean(dim=2, keepdim=True), eval_cache.row_proj_w)
+            if (
+                eval_cache.global_attn_score_w is not None
+                and eval_cache.global_attn_proj_w is not None
+            ):
+                h_flat = h.reshape(B, H * W, D)
+                attn_logits = (
+                    F.linear(h_flat, eval_cache.global_attn_score_w)
+                    .squeeze(-1)
+                    .mul_(math.log(max(2, H * W)))
+                )
+                attn_weights = F.softmax(attn_logits, dim=-1)
+                del attn_logits
+                h_summary = torch.bmm(attn_weights.unsqueeze(1), h_flat)
+                del attn_weights, h_flat
+                h_attn = F.linear(h_summary, eval_cache.global_attn_proj_w).unsqueeze(1)
+                del h_summary
+                h_row.add_(h_attn)
+                del h_attn
+            h_col = F.linear(h.mean(dim=1, keepdim=True), eval_cache.col_proj_w)
+
+            h_nchw = h.permute(0, 3, 1, 2)
+            del h
+            if (
+                self.dw_row is not None
+                and self.dw_col is not None
+                and eval_cache.dw_row_w is not None
+                and eval_cache.dw_col_w is not None
+            ):
+                h_conv = F.conv2d(
+                    h_nchw,
+                    eval_cache.dw_row_w,
+                    self.dw_row.bias,
+                    stride=self.dw_row.stride,
+                    padding=self.dw_row.padding,
+                    dilation=self.dw_row.dilation,
+                    groups=self.dw_row.groups,
+                )
+                x.add_(h_conv.permute(0, 2, 3, 1))
+                del h_conv
+                h_conv = F.conv2d(
+                    h_nchw,
+                    eval_cache.dw_col_w,
+                    self.dw_col.bias,
+                    stride=self.dw_col.stride,
+                    padding=self.dw_col.padding,
+                    dilation=self.dw_col.dilation,
+                    groups=self.dw_col.groups,
+                )
+                del h_nchw
+                x.add_(h_conv.permute(0, 2, 3, 1))
+                del h_conv
+            else:
+                assert self.dwconv is not None and eval_cache.dwconv_w is not None
+                h_conv = F.conv2d(
+                    h_nchw,
+                    eval_cache.dwconv_w,
+                    self.dwconv.bias,
+                    stride=self.dwconv.stride,
+                    padding=self.dwconv.padding,
+                    dilation=self.dwconv.dilation,
+                    groups=self.dwconv.groups,
+                )
+                if self.dwconv_wide is not None and eval_cache.dwconv_wide_w is not None:
+                    x.add_(h_conv.permute(0, 2, 3, 1))
+                    del h_conv
+                    h_conv = F.conv2d(
+                        h_nchw,
+                        eval_cache.dwconv_wide_w,
+                        eval_cache.dwconv_wide_b,
+                        stride=self.dwconv_wide.stride,
+                        padding=self.dwconv_wide.padding,
+                        dilation=self.dwconv_wide.dilation,
+                        groups=self.dwconv_wide.groups,
+                    )
+                del h_nchw
+                x.add_(h_conv.permute(0, 2, 3, 1))
+                del h_conv
+
+            x.add_(h_row)
+            del h_row
+            x.add_(h_col)
+            del h_col
+
+            h_norm = F.rms_norm(x, (D,), None, self.norm_channel.eps)
+            if (
+                _HAS_MKLDNN_LINEAR_POINTWISE
+                and x.device.type == "cpu"
+                and x.dtype == torch.float32
+                and x.is_contiguous()
+                and B * H * W >= _MKLDNN_MLP_MIN_TOKENS
+            ):
+                h_mid = torch.ops.mkldnn._linear_pointwise(
+                    h_norm,
+                    eval_cache.mlp_w1,
+                    eval_cache.mlp_b1,
+                    "gelu",
+                    [],
+                    "none",
+                )
+                del h_norm
+                x_out = torch.ops.mkldnn._linear_pointwise.binary(
+                    h_mid,
+                    x,
+                    eval_cache.mlp_w2,
+                    eval_cache.mlp_b2,
+                    "add",
+                )
+                del h_mid
+                return x_out
+
+            h_lin = F.linear(h_norm, eval_cache.mlp_w1, eval_cache.mlp_b1)
+            del h_norm
+            h_mid = F.gelu(h_lin)
+            del h_lin
+            h_mlp = F.linear(h_mid, eval_cache.mlp_w2, eval_cache.mlp_b2)
+            del h_mid
+            x.add_(h_mlp)
+            del h_mlp
+            return x
+
         h = self.norm_spatial(x)
         h_nchw = h.permute(0, 3, 1, 2)
         if self.dw_row is not None and self.dw_col is not None:
@@ -258,7 +471,14 @@ class ResolutionInvariantNet(nn.Module):
         x: torch.Tensor,
         folded_weights: list[_FoldedBlockWeights] | None = None,
         inplace_input: bool = False,
+        eval_block_cache: list[_EvalBlockCache] | None = None,
     ) -> torch.Tensor:
+        if eval_block_cache is not None:
+            for block, block_cache in zip(self.blocks, eval_block_cache):
+                x = block._forward_impl(x, inplace_input=inplace_input, eval_cache=block_cache)
+            out = self.final_norm(x)
+            del x
+            return out
         if folded_weights is None:
             for block in self.blocks:
                 x = block._forward_impl(x, inplace_input=inplace_input)
@@ -591,23 +811,41 @@ class TinyRecursiveModel(nn.Module):
             return final_preds, exit_steps
 
         x_2d = x.view(B, grid_h, grid_w)
-        x_emb = self.token_emb(x_2d)
         use_precomputed_step = (
             type(self).forward_step is TinyRecursiveModel.forward_step
             and type(self).strm_step is TinyRecursiveModel.strm_step
             and type(self)._strm_step_with_cand is TinyRecursiveModel._strm_step_with_cand
         )
-        x_proj = self._project_input(x_emb) if use_precomputed_step else None
         use_eval_fast_path = (
             (not self.training)
             and use_precomputed_step
             and type(self.net) is ResolutionInvariantNet
+            and all(type(block) is SpatialConvBlock for block in self.net.blocks)
+            and type(self).init_state is TinyRecursiveModel.init_state
         )
+        use_x_table = (
+            use_eval_fast_path
+            and type(self)._project_input is TinyRecursiveModel._project_input
+        )
+
+        x_emb: torch.Tensor | None
+        if use_x_table:
+            x_table = self._project_input(self.token_emb.weight)
+            x_proj: torch.Tensor | None = F.embedding(x_2d, x_table)
+            del x_table
+            x_emb = None
+        else:
+            x_emb = self.token_emb(x_2d)
+            x_proj = self._project_input(x_emb) if use_precomputed_step else None
+
         eval_alpha: torch.Tensor | None = None
-        folded_weights: list[_FoldedBlockWeights] | None = None
+        h_init_proj: torch.Tensor | None = None
+        eval_block_cache: list[_EvalBlockCache] | None = None
         if use_eval_fast_path:
-            eval_alpha = self._sample_alpha(x_emb)
-            folded_weights = [block._fold_eval_weights() for block in self.net.blocks]
+            assert x_proj is not None
+            eval_alpha = self._sample_alpha(x_proj)
+            h_init_proj = self.in_proj_h(self.h_init.to(device=device, dtype=x_proj.dtype))
+            eval_block_cache = [block._build_eval_cache() for block in self.net.blocks]
         h = self.init_state(B, grid_h, grid_w, device)
         active_idx = torch.arange(B, device=device)
         prev_preds: torch.Tensor | None = None
@@ -626,19 +864,34 @@ class TinyRecursiveModel(nn.Module):
 
         for step in range(1, max_steps + 1):
             if use_eval_fast_path:
-                assert x_proj is not None and eval_alpha is not None
-                step_in = self.in_proj_h(h).add_(x_proj)
-                h_cand = self.net._forward_eval(
-                    step_in,
-                    folded_weights=folded_weights,
-                    inplace_input=True,
+                assert (
+                    x_proj is not None
+                    and eval_alpha is not None
+                    and h_init_proj is not None
+                    and eval_block_cache is not None
                 )
-                h = torch.lerp(h, h_cand, eval_alpha)
+                if step == 1:
+                    x_cur = x_proj + h_init_proj
+                else:
+                    x_cur = self.in_proj_h(h).add_(x_proj)
+                h_cand = self.net._forward_eval(
+                    x_cur,
+                    inplace_input=True,
+                    eval_block_cache=eval_block_cache,
+                )
+                del x_cur
+                if step == 1:
+                    h = torch.lerp(h, h_cand, eval_alpha)
+                else:
+                    h.lerp_(h_cand, eval_alpha)
+                del h_cand
                 logits = self.out_head(self._slow_channels(h))
                 halt_logit = self.halt_head(h.mean(dim=(1, 2))).squeeze(-1) if compute_halt else None
             elif use_precomputed_step:
+                assert x_emb is not None
                 h, logits, halt_logit = self.forward_step(x_emb, h, x_proj=x_proj)
             else:
+                assert x_emb is not None
                 h, logits, halt_logit = self.forward_step(x_emb, h)
             flat_logits = logits.reshape(active_idx.size(0), grid_h * grid_w, self.vocab_size)
             preds = flat_logits.argmax(dim=-1)
@@ -722,7 +975,8 @@ class TinyRecursiveModel(nn.Module):
                             active_idx = active_idx[keep]
                             break
                         active_idx = active_idx[keep]
-                        x_emb = x_emb[keep]
+                        if x_emb is not None:
+                            x_emb = x_emb[keep]
                         if x_proj is not None:
                             x_proj = x_proj[keep]
                         h = h[keep]
