@@ -27,7 +27,7 @@ def predict_batch(
     max_steps = 36 if grid_h * grid_w <= 100 else 24
     min_steps = 3
     patience = 2
-    conf_threshold = 0.70
+    conf_threshold = 0.65
     fallback_patience = 6
     track_peak_conf = True
 
