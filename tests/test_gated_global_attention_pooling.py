@@ -8,27 +8,44 @@ import pytest
 
 
 def test_global_attention_pooling_zero_init_exact_baseline_parity() -> None:
-    """At step 0 (global_attn_gate == 0), SpatialConvBlock matches unweighted row/col pooling exactly."""
+    """At step 0 (all gates == 0), SpatialConvBlock matches pure 3x3 dwconv + MLP; with row/col open and global_attn_gate == 0 it matches gated row/col."""
     torch = pytest.importorskip("torch")
     from src.model import SpatialConvBlock
 
     torch.manual_seed(0)
     block = SpatialConvBlock(dim=32, axial_kernel=0, use_global_attn=True)
     assert block.global_attn_gate is not None
+    assert block.wide_gate is not None
     assert torch.all(block.global_attn_gate == 0.0)
+    assert torch.all(block.row_gate == 0.0)
+    assert torch.all(block.col_gate == 0.0)
+    assert torch.all(block.wide_gate == 0.0)
 
     x = torch.randn(2, 8, 8, 32)
     with torch.no_grad():
         out = block(x)
-        # Compute exact baseline output without global attention branch
+        # At step 0, wide_gate == row_gate == col_gate == global_attn_gate == 0
         h = block.norm_spatial(x)
         assert block.dwconv is not None
         h_spatial = block.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        h_global = block.row_proj(h.mean(dim=2, keepdim=True)) + block.col_proj(h.mean(dim=1, keepdim=True))
-        expected = x + h_spatial + h_global
+        expected = x + h_spatial
         expected = expected + block.channel_mlp(block.norm_channel(expected))
 
     assert torch.allclose(out, expected, atol=1e-6)
+
+    # With row/col gates open and global_attn_gate still 0, output matches gated row/col pooling exactly
+    with torch.no_grad():
+        block.row_gate.fill_(0.35)
+        block.col_gate.fill_(-0.25)
+        out_rc = block(x)
+        h_global = (
+            block.row_proj(h.mean(dim=2, keepdim=True)) * torch.tanh(block.row_gate)
+            + block.col_proj(h.mean(dim=1, keepdim=True)) * torch.tanh(block.col_gate)
+        )
+        expected_rc = x + h_spatial + h_global
+        expected_rc = expected_rc + block.channel_mlp(block.norm_channel(expected_rc))
+
+    assert torch.allclose(out_rc, expected_rc, atol=1e-6)
 
 
 def test_global_attention_pooling_broadcasts_salient_cell_when_gate_open() -> None:

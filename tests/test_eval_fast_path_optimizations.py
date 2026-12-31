@@ -14,6 +14,10 @@ def _randomize_norms_and_gates(model) -> None:
         for block in model.net.blocks:
             block.norm_spatial.weight.uniform_(0.5, 1.5)
             block.norm_channel.weight.uniform_(0.5, 1.5)
+            block.row_gate.uniform_(-0.75, 0.75)
+            block.col_gate.uniform_(-0.75, 0.75)
+            if block.wide_gate is not None:
+                block.wide_gate.uniform_(-0.75, 0.75)
             if block.global_attn_gate is not None:
                 block.global_attn_gate.uniform_(-0.75, 0.75)
 
@@ -110,6 +114,10 @@ def test_spatial_conv_block_eval_cache_matches_train_forward(
         for block in net.blocks:
             block.norm_spatial.weight.uniform_(0.5, 1.5)
             block.norm_channel.weight.uniform_(0.5, 1.5)
+            block.row_gate.uniform_(-0.75, 0.75)
+            block.col_gate.uniform_(-0.75, 0.75)
+            if block.wide_gate is not None:
+                block.wide_gate.uniform_(-0.75, 0.75)
             if block.global_attn_gate is not None:
                 block.global_attn_gate.uniform_(-0.75, 0.75)
 
