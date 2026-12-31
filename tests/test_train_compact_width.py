@@ -10,11 +10,11 @@ def test_compute_batch_size_area_adaptive() -> None:
     from src.train import _compute_batch_size
 
     assert _compute_batch_size(15, 15) == 16
-    assert _compute_batch_size(9, 9) == 16
-    assert _compute_batch_size(8, 8) == 16
-    assert _compute_batch_size(12, 12) == 16
+    assert _compute_batch_size(9, 9) == 32
+    assert _compute_batch_size(8, 8) == 32
+    assert _compute_batch_size(12, 12) == 25
     # Clamps cleanly at extremes
-    assert _compute_batch_size(4, 4) == 16
+    assert _compute_batch_size(4, 4) == 32
     assert _compute_batch_size(25, 25) == 16
 
 
@@ -82,10 +82,12 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     assert meta15["dim"] == 96
     assert meta15["bptt_window"] == 6
     assert meta15["batch_size"] == 16
+    assert meta15["lr_max"] == pytest.approx(3e-3)
+    assert meta15["lr_min"] == pytest.approx(3e-4)
     assert meta15["steps"] == 2
     assert meta15["samples_seen"] == 32
 
-    # 9x9 -> batch_size=16, dim=96 (32 samples -> 2 optimizer steps)
+    # 9x9 -> batch_size=32, dim=96 (32 samples -> 1 optimizer step)
     x9 = torch.randint(0, 10, (32, 81))
     y9 = torch.randint(0, 10, (32, 81))
     model9, meta9 = train_model(
@@ -95,6 +97,8 @@ def test_train_model_selects_dim96_and_area_batch_size() -> None:
     assert model9.bptt_window == 6
     assert meta9["dim"] == 96
     assert meta9["bptt_window"] == 6
-    assert meta9["batch_size"] == 16
-    assert meta9["steps"] == 2
+    assert meta9["batch_size"] == 32
+    assert meta9["lr_max"] == pytest.approx(4e-3)
+    assert meta9["lr_min"] == pytest.approx(4e-4)
+    assert meta9["steps"] == 1
     assert meta9["samples_seen"] == 32

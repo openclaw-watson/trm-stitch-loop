@@ -15,7 +15,7 @@ from src.model import TinyRecursiveModel
 
 
 def _compute_batch_size(grid_h: int, grid_w: int, target_tokens: int = 3600) -> int:
-    return max(16, min(16, target_tokens // max(1, grid_h * grid_w)))
+    return max(16, min(32, target_tokens // max(1, grid_h * grid_w)))
 
 
 def _build_optimizer(
@@ -82,9 +82,10 @@ def train_model(
         bptt_window=6,
     ).to(device)
 
-    optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
-
     batch_size = _compute_batch_size(grid_h=grid_h, grid_w=grid_w, target_tokens=3600)
+    lr_max = 3e-3 + 1e-3 * ((batch_size - 16) / 16.0)
+    lr_min = 0.1 * lr_max
+    optimizer = _build_optimizer(model, lr=lr_max, weight_decay=0.05)
     n_samples = train_x.size(0)
     steps = 0
     epochs = 0
@@ -146,7 +147,7 @@ def train_model(
                 progress = min(1.0, samples_seen / max(1, max_train_samples))
             else:
                 progress = min(1.0, (time.perf_counter() - t_start) / max(1.0, train_budget_sec))
-            lr = _compute_lr(progress, lr_max=3e-3, lr_min=3e-4, warmup_frac=0.05)
+            lr = _compute_lr(progress, lr_max=lr_max, lr_min=lr_min, warmup_frac=0.05)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
@@ -256,6 +257,8 @@ def train_model(
         "dim": model.dim,
         "bptt_window": model.bptt_window,
         "batch_size": batch_size,
+        "lr_max": lr_max,
+        "lr_min": lr_min,
         "ema_decay_final": round(ema_decay, 5),
         "final_train_loss": round(last_loss, 4),
         "final_train_exact_batch": round(last_exact, 4),
