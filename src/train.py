@@ -57,7 +57,7 @@ def train_model(
     train_budget_sec: float,
     seed: int = 42,
     max_train_samples: int | None = None,
-    label_smoothing: float = 0.03,
+    label_smoothing: float = 0.0,
 ) -> tuple[TinyRecursiveModel, dict[str, Any]]:
     if not (0.0 <= label_smoothing < 1.0):
         raise ValueError(f"Expected label_smoothing in [0.0, 1.0), got {label_smoothing}")
