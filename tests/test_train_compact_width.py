@@ -31,16 +31,19 @@ def test_decoupled_weight_decay_groups() -> None:
     assert param_count < 0.6 * param_count_128
 
     optimizer = _build_optimizer(model, lr=3e-3, weight_decay=0.05)
-    assert len(optimizer.param_groups) == 2
+    assert len(optimizer.param_groups) == 3
 
-    decay_group, no_decay_group = optimizer.param_groups
+    decay_group, no_decay_group, flip_gate_group = optimizer.param_groups
     assert decay_group["weight_decay"] == pytest.approx(0.05)
     assert no_decay_group["weight_decay"] == pytest.approx(0.0)
+    assert flip_gate_group["weight_decay"] == pytest.approx(0.25)
 
     assert len(decay_group["params"]) > 0
     assert len(no_decay_group["params"]) > 0
+    assert len(flip_gate_group["params"]) == 2
     assert all(p.ndim >= 2 for p in decay_group["params"])
     assert all(p.ndim < 2 for p in no_decay_group["params"])
+    assert all(p.ndim == 4 for p in flip_gate_group["params"])
 
     # Every trainable parameter is accounted for exactly once
     grouped_ids = {id(p) for g in optimizer.param_groups for p in g["params"]}

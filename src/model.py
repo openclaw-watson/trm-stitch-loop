@@ -40,6 +40,7 @@ class SpatialConvBlock(nn.Module):
         axial_kernel: int = 0,
         local_kernel: int = 5,
         use_global_attn: bool = True,
+        use_hv_flip: bool = False,
     ) -> None:
         super().__init__()
         if axial_kernel < 0 or (axial_kernel > 0 and axial_kernel % 2 == 0):
@@ -50,6 +51,7 @@ class SpatialConvBlock(nn.Module):
         self.axial_kernel = axial_kernel
         self.local_kernel = local_kernel
         self.use_global_attn = use_global_attn
+        self.use_hv_flip = use_hv_flip
 
         self.norm_spatial = RMSNorm(dim)
         if axial_kernel > 1:
@@ -95,6 +97,16 @@ class SpatialConvBlock(nn.Module):
             self.global_attn_proj = None
             self.global_attn_gate = None
 
+        # Static zero-init 4D gated H/V reflection residual branch.
+        # 4D gate shape (1, 1, 1, dim) broadcasts directly and receives stronger weight decay
+        # so unused reflection channels stay closed during OOD size extrapolation.
+        if use_hv_flip:
+            self.flip_h_gate: nn.Parameter | None = nn.Parameter(torch.zeros(1, 1, 1, dim))
+            self.flip_v_gate: nn.Parameter | None = nn.Parameter(torch.zeros(1, 1, 1, dim))
+        else:
+            self.flip_h_gate = None
+            self.flip_v_gate = None
+
         self.norm_channel = RMSNorm(dim)
         self.channel_mlp = nn.Sequential(
             nn.Linear(dim, channel_hidden),
@@ -106,6 +118,7 @@ class SpatialConvBlock(nn.Module):
         self,
         x: torch.Tensor,
         folded_gate_weight: torch.Tensor | None = None,
+        folded_flip_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         inplace_input: bool = False,
     ) -> torch.Tensor:
         # x: [B, H, W, D]
@@ -120,6 +133,19 @@ class SpatialConvBlock(nn.Module):
         else:
             assert self.dwconv is not None
             h_spatial = self.dwconv(h_nchw).permute(0, 2, 3, 1)
+        if self.flip_h_gate is not None and self.flip_v_gate is not None:
+            if not self.training and folded_flip_scales is not None:
+                scale_h, scale_v = folded_flip_scales
+                h_spatial.add_(h.flip(2).mul_(scale_h).add_(h.flip(1).mul_(scale_v)))
+            else:
+                h_flip = 0.5 * (
+                    h.flip(2) * torch.tanh(self.flip_h_gate)
+                    + h.flip(1) * torch.tanh(self.flip_v_gate)
+                )
+                if not self.training:
+                    h_spatial.add_(h_flip)
+                else:
+                    h_spatial = h_spatial + h_flip
         h_row = self.row_proj(h.mean(dim=2, keepdim=True))
         if (
             self.global_attn_score is not None
@@ -162,6 +188,7 @@ class ResolutionInvariantNet(nn.Module):
                     axial_kernel=(7 if idx == depth - 1 else 0),
                     local_kernel=local_kernel,
                     use_global_attn=(idx == 0),
+                    use_hv_flip=(idx == 0),
                 )
                 for idx in range(depth)
             ]
@@ -172,14 +199,22 @@ class ResolutionInvariantNet(nn.Module):
         self,
         x: torch.Tensor,
         folded_gate_weights: list[torch.Tensor | None] | None = None,
+        folded_flip_scales: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
         inplace_input: bool = False,
     ) -> torch.Tensor:
-        if folded_gate_weights is None:
+        if folded_gate_weights is None and folded_flip_scales is None:
             for block in self.blocks:
                 x = block._forward_impl(x, inplace_input=inplace_input)
         else:
-            for block, folded_w in zip(self.blocks, folded_gate_weights):
-                x = block._forward_impl(x, folded_gate_weight=folded_w, inplace_input=inplace_input)
+            for idx, block in enumerate(self.blocks):
+                folded_w = folded_gate_weights[idx] if folded_gate_weights is not None else None
+                flip_scales = folded_flip_scales[idx] if folded_flip_scales is not None else None
+                x = block._forward_impl(
+                    x,
+                    folded_gate_weight=folded_w,
+                    folded_flip_scales=flip_scales,
+                    inplace_input=inplace_input,
+                )
         return self.final_norm(x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -520,6 +555,7 @@ class TinyRecursiveModel(nn.Module):
         )
         eval_alpha: torch.Tensor | None = None
         folded_gate_weights: list[torch.Tensor | None] | None = None
+        folded_flip_scales: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None
         if use_eval_fast_path:
             eval_alpha = self._sample_alpha(x_emb)
             folded_gate_weights = [
@@ -530,6 +566,17 @@ class TinyRecursiveModel(nn.Module):
                         and block.global_attn_proj is not None
                         and block.global_attn_gate is not None
                     )
+                    else None
+                )
+                for block in self.net.blocks
+            ]
+            folded_flip_scales = [
+                (
+                    (
+                        0.5 * torch.tanh(block.flip_h_gate),
+                        0.5 * torch.tanh(block.flip_v_gate),
+                    )
+                    if (block.flip_h_gate is not None and block.flip_v_gate is not None)
                     else None
                 )
                 for block in self.net.blocks
@@ -557,6 +604,7 @@ class TinyRecursiveModel(nn.Module):
                 h_cand = self.net._forward_eval(
                     step_in,
                     folded_gate_weights=folded_gate_weights,
+                    folded_flip_scales=folded_flip_scales,
                     inplace_input=True,
                 )
                 h = torch.lerp(h, h_cand, eval_alpha)

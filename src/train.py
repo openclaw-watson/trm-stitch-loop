@@ -22,14 +22,28 @@ def _build_optimizer(
     model: TinyRecursiveModel,
     lr: float = 3e-3,
     weight_decay: float = 0.05,
+    flip_gate_weight_decay: float = 0.25,
 ) -> torch.optim.AdamW:
-    decay_params = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
-    no_decay_params = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
+    decay_params: list[torch.nn.Parameter] = []
+    no_decay_params: list[torch.nn.Parameter] = []
+    flip_gate_params: list[torch.nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.endswith(("flip_h_gate", "flip_v_gate")):
+            flip_gate_params.append(p)
+        elif p.ndim >= 2:
+            decay_params.append(p)
+        else:
+            no_decay_params.append(p)
+    param_groups: list[dict[str, Any]] = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    if flip_gate_params:
+        param_groups.append({"params": flip_gate_params, "weight_decay": flip_gate_weight_decay})
     return torch.optim.AdamW(
-        [
-            {"params": decay_params, "weight_decay": weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
-        ],
+        param_groups,
         lr=lr,
         betas=(0.9, 0.95),
     )
